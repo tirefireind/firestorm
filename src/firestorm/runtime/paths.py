@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -28,6 +29,22 @@ def worker_pi_transcript(session_dir: Path, session_id: str) -> Path:
     if not files or files[0].is_symlink() or not files[0].is_file():
         raise ValueError("previous worker Pi transcript is unavailable")
     return files[0].resolve()
+
+
+def saved_transcript_cwd(transcript: Path, session_id: str) -> str | None:
+    """Validate an exact resume without changing any indexed byte offsets."""
+    with transcript.open("rb") as source:
+        try:
+            header = json.loads(source.readline())
+        except ValueError:
+            raise ValueError("saved Pi transcript has an invalid header") from None
+    if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != session_id:
+        raise ValueError("saved Pi transcript header does not match the selected session ID")
+    # Pi migrates older versions in place on open. An exact resume must not do that.
+    if header.get("version") != 3:
+        raise ValueError("saved Pi transcript is not in append-only Pi session format (version 3)")
+    cwd = header.get("cwd")
+    return cwd if isinstance(cwd, str) else None
 
 
 def session_files(session_dir: Path) -> Path:

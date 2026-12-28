@@ -3209,6 +3209,9 @@ class Store:
         if c["session_id"] == session_id:
             return True
         job_id = c["job_id"]
+        successor = self.q.reload_successor(session_id=c["session_id"])
+        if successor and successor.id == session_id:
+            return True
         if not self.conversation_for_job(job_id):
             return False
         head = self.q.conversation_message_session(job_id=job_id)
@@ -4547,12 +4550,70 @@ class Store:
             with self.db:
                 self.q.set_conversation_hibernation(session_id=session_id, checkout=checkout, blocked_reason=reason)
 
-    def begin_hibernation(self, job_id: str, session_id: str, *, finish_sequence: int | None = None) -> bool:
+    def session_reload_status(self, session_id: str) -> dict[str, Any] | None:
+        reload = self.q.session_reload(session_id=session_id)
+        if reload is None:
+            return None
+        if reload.successor_id:
+            successor = self.q.reload_successor(session_id=session_id)
+            return {"successor_id": successor.id} if successor else None
+        return {
+            **({"pending": True} if reload.checkpoint or not reload.error else {}),
+            **({"error": reload.error} if reload.error else {}),
+        }
+
+    def reload_history(self, session_id: str) -> list[str]:
+        return [*(row.source_id for row in self.q.reload_predecessors(session_id=session_id)), session_id]
+
+    def request_session_reload(
+        self,
+        job_id: str,
+        session_id: str,
+        key: str,
+        sequence: int,
+        settings: dict[str, Any],
+    ) -> None:
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            session = tx.session(id=session_id)
+            if not session or session.job_id != job_id or session.status != "running":
+                raise ValueError("/reload needs a live session")
+            state = tx.job(id=job_id).state
+            if state == "paused":
+                raise ValueError("Play the storm before running /reload")
+            if state not in {"running", "needs_owner"}:
+                raise ValueError("/reload needs an open job")
+            if (
+                tx.pending_session_messages(session_id=session_id).fetchone()
+                or tx.deliverable_replies(session_id=session_id).fetchone()
+            ):
+                raise ValueError("Wait for pending input to settle before reloading")
+            tx.request_session_reload(
+                session_id=session_id,
+                request_id=key,
+                settled_sequence=sequence,
+                settings=json.dumps(settings),
+            )
+
+    def reject_session_reload(self, session_id: str, error: str, *, unpark: bool = False) -> None:
+        with self.q.transaction(mode="IMMEDIATE") as tx:
+            tx.reject_session_reload(session_id=session_id, error=error[:300])
+            if unpark and tx.session(id=session_id).status == "hibernating":
+                tx.set_session_status(id=session_id, status="running", ended_at=None)
+
+    def begin_hibernation(
+        self,
+        job_id: str,
+        session_id: str,
+        *,
+        finish_sequence: int | None = None,
+        reload_request: str | None = None,
+        checkpoint: str | None = None,
+    ) -> bool:
         """Fence outbox delivery before asking the runner to stop, without moving in-flight commands."""
         with self.q.transaction(mode="IMMEDIATE") as tx:
             session = tx.session(id=session_id)
             if (
-                not self.conversation_for_job(job_id)
+                (reload_request is None and not self.conversation_for_job(job_id))
                 or self.job(job_id)["state"] not in {"running", "needs_owner"}
                 or not session
                 or session.job_id != job_id
@@ -4570,6 +4631,13 @@ class Store:
                 or tx.deliverable_replies(session_id=session_id).fetchone()
             ):
                 return False
+            reload = tx.session_reload(session_id=session_id)
+            if reload_request is None and reload and not reload.error and not reload.successor_id:
+                return False  # The explicit request owns this park, not the idle timer.
+            if reload_request is not None:
+                if not reload or reload.request_id != reload_request or reload.error or checkpoint is None:
+                    return False
+                tx.checkpoint_session_reload(session_id=session_id, request_id=reload_request, checkpoint=checkpoint)
             tx.set_session_status(id=session_id, status="hibernating", ended_at=None)
             return True
 

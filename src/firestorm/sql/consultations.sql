@@ -14,7 +14,9 @@ ORDER BY rowid DESC LIMIT 1;
 -- name: active-session-consultation?
 SELECT * FROM consultation
 WHERE
-    session_id = :session_id AND state IN (
+    (session_id = :session_id OR session_id IN (
+        SELECT source_id FROM session_reload_chain WHERE target_id = :session_id
+    )) AND state IN (
         'awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner',
         'response_queued', 'delivering', 'discussing'
     )
@@ -31,7 +33,9 @@ WHERE id = :id;
 -- name: active-session-consultations
 SELECT * FROM consultation
 WHERE
-    session_id = :session_id AND state IN (
+    (session_id = :session_id OR session_id IN (
+        SELECT source_id FROM session_reload_chain WHERE target_id = :session_id
+    )) AND state IN (
         'awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner',
         'response_queued', 'delivering', 'discussing'
     )
@@ -56,7 +60,9 @@ WHERE consultation_id = :consultation_id AND revision = :revision AND recipient 
 -- A question of the session's still open, or a reply to one not yet delivered.
 SELECT 1 AS found FROM consultation AS c
 WHERE
-    c.session_id = :session_id
+    (c.session_id = :session_id OR c.session_id IN (
+        SELECT source_id FROM session_reload_chain WHERE target_id = :session_id
+    ))
     AND (c.state IN (
         'awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued',
         'delivering', 'discussing'
@@ -73,7 +79,9 @@ LIMIT 1;  -- noqa: AM09
 -- name: session-awaiting-owner-input?
 SELECT 1 AS found FROM consultation AS c
 WHERE
-    c.session_id = :session_id
+    (c.session_id = :session_id OR c.session_id IN (
+        SELECT source_id FROM session_reload_chain WHERE target_id = :session_id
+    ))
     AND NOT EXISTS (SELECT 1 FROM pr_repair_circuit WHERE consultation_id = c.id)
     AND (
         c.state IN ('awaiting_lead', 'awaiting_orchestrator', 'awaiting_owner', 'response_queued', 'delivering')
@@ -332,7 +340,14 @@ ORDER BY started_at DESC, session_order DESC LIMIT 1;
 -- replies address the asker; acceptance replies address the running goal session.
 SELECT r.* FROM reply AS r INNER JOIN consultation AS c ON r.consultation_id = c.id
 WHERE
-    :session_id = COALESCE(r.delivery_session_id, CASE WHEN json_extract(c.evidence_refs, '$[2]') = 'firestorm/acceptance' THEN (
+    :session_id = COALESCE(
+        CASE WHEN r.status = 'queued' THEN (
+            SELECT successor.id FROM session_reload_chain AS route
+            JOIN agent_session AS successor ON successor.id = route.target_id AND successor.status = 'running'
+            WHERE route.source_id = COALESCE(r.delivery_session_id, c.session_id)
+            ORDER BY successor.rowid DESC LIMIT 1
+        ) END,
+        r.delivery_session_id, CASE WHEN json_extract(c.evidence_refs, '$[2]') = 'firestorm/acceptance' THEN (
         SELECT s.id FROM consultation_goal_receiver AS s WHERE s.job_id = c.job_id
         ORDER BY s.started_at DESC, s.session_order DESC LIMIT 1
     ) ELSE c.session_id END)
@@ -381,6 +396,14 @@ WHERE c.state IN ('response_queued', 'delivering') AND NOT EXISTS (
             AND EXISTS (SELECT 1 FROM consultation_goal_receiver AS goal WHERE goal.job_id = c.job_id)
         )
         OR s.status IN ('running', 'unknown', 'hibernating')
+        OR (r.status = 'queued' AND EXISTS (
+            SELECT 1 FROM agent_session AS head
+            LEFT JOIN session_reload AS reload ON reload.session_id = head.id
+            WHERE (head.id = s.id OR head.id IN (SELECT target_id FROM session_reload_chain WHERE source_id = s.id))
+                AND (head.status = 'running' OR
+                    (head.status IN ('hibernating', 'hibernated')
+                        AND reload.checkpoint IS NOT NULL AND reload.successor_id IS NULL))
+        ))
         OR EXISTS (SELECT 1 FROM parked_conversation_reply AS p WHERE p.idempotency_key = r.idempotency_key)
     )
 )

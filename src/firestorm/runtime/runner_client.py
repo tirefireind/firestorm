@@ -24,6 +24,29 @@ def settled_model_failure(summary: dict[str, Any]) -> bool:
     )
 
 
+def reload_idle_sequence(summary: dict[str, Any]) -> int:
+    """Preflight only. The settled stop on the runner is the admission fence."""
+    if summary.get("phase") != "running":
+        raise ValueError("/reload needs a live Pi runner")
+    if summary.get("execution_suspended"):
+        raise ValueError("Play the storm before running /reload")
+    if summary.get("budget", {}).get("state", "within") != "within":
+        raise ValueError("/reload cannot restart a head that reached its activation budget")
+    phase = summary.get("agent_phase")
+    sequence = summary.get("settled_sequence", summary.get("last_sequence"))
+    if (
+        (phase != "settled" and not (phase == "idle" and summary.get("start_idle")))
+        or any(
+            summary.get(key)
+            for key in ("is_streaming", "active_tools", "pending_messages", "compacting", "switching_model")
+        )
+        or type(sequence) is not int
+        or sequence <= 0
+    ):
+        raise ValueError("Wait for Pi to be idle before reloading (no turn or compaction in progress)")
+    return sequence
+
+
 class RunnerNotConnected(OSError):
     """A mailbox attempt failed to connect before sending any command bytes."""
 
@@ -119,6 +142,7 @@ class DriverClient:
 
     async def stop_after_settled(
         self, activation_id: str, *, hibernate_at: int | None = None, finish_handback: bool = False,
+        reload_at: int | None = None,
     ) -> dict[str, Any]:
         """Fence a settled turn; hibernation also pins which turn was observed idle."""
         result = await self._request(
@@ -128,6 +152,7 @@ class DriverClient:
                 "command_id": f"hibernate:{activation_id}" if hibernate_at is not None else f"stop:{activation_id}",
                 **({"hibernate_at": hibernate_at} if hibernate_at is not None else {}),
                 **({"finish_handback": True} if finish_handback else {}),
+                **({"reload_at": reload_at} if reload_at is not None else {}),
             },
         )
         if not result.get("ok"):

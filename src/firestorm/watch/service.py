@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
@@ -45,6 +46,7 @@ from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.agent import (
     EFFICACY_AUDIT,
     conversation_policy,
+    goal_session_routing,
     profile_for,
     worktree_conversation_modes,
 )
@@ -59,8 +61,9 @@ from firestorm.runtime.activation import SessionFork, prepare_pi_fork
 from firestorm.runtime.control_sandbox import project_scratch_path
 from firestorm.runtime.handoff import PhaseHandoff
 from firestorm.runtime.journal import runner_journal_path
-from firestorm.runtime.paths import ACTIVATION_BAZEL_CACHE_DIR, driver_directory
-from firestorm.runtime.runner_client import DriverClient, RunnerClient, settled_model_failure
+from firestorm.runtime.paths import ACTIVATION_BAZEL_CACHE_DIR, driver_directory, worker_pi_transcript
+from firestorm.runtime.pi_resources import head_pi_resources
+from firestorm.runtime.runner_client import DriverClient, RunnerClient, reload_idle_sequence, settled_model_failure
 from firestorm.statechart import StateChart
 from firestorm.storms import ARCHIVED, DETACH_CONVERSATION_TRIGGER, DONE, PAUSED, STOPPED
 from firestorm.trackers.tattle import ensure_plan_default
@@ -962,7 +965,11 @@ class WatchService:
         """Close through the normal conversation path, only after the runner has durably parked."""
         web, job = self.web_store, self.job_id
         parked = web.q.hibernated_conversation_head(job_id=job)
-        if not parked or not (receipt := web.conversation_finish_request(job, parked.id, parked=True)):
+        if (
+            not parked
+            or web.q.pending_head_reload(job_id=job)
+            or not (receipt := web.conversation_finish_request(job, parked.id, parked=True))
+        ):
             return
         if conversation_policy(self.conversation["mode"]).owns_worktree:
             # A direct PR publication and finish can happen in the same turn.
@@ -1091,6 +1098,8 @@ class WatchService:
             and self.web_store.conversation_wake_pending(self.job_id)
         ):
             return "conversation_wake", (), frozenset()
+        if self.web_store.q.pending_head_reload(job_id=self.job_id):
+            return "session_reload", (), frozenset()
         last = self.store.last_sweep(self.config.id)
         if last is None:
             return "startup", (), frozenset()
@@ -1466,6 +1475,11 @@ class WatchService:
             ci_diagnostics = not text_only and profile.allows("ci_diagnostics") and RunnerDiagnostics.configured_for(
                 self.environ, self.config.forgejo_url, self.config.repo
             )
+            resources = (
+                head_pi_resources(self.instance_root, config.repo_key)
+                if not text_only and task_ref == f"goal:{config.id}" and goal_session_routing(role).receiver
+                else None
+            )
             activation = PLUGINS.effects["spawn_actor"].run(
                 HostAccess(
                     frozenset({"launch_session"}),
@@ -1510,6 +1524,7 @@ class WatchService:
                     else {}
                 ),
                 **({"skill_paths": skill_paths} if skill_paths else {}),
+                **({"head_resources": resources} if resources is not None else {}),
                 **({"system_prompt": system_prompt} if system_prompt is not None else {}),
                 **({"review_report_contract": review_report_contract} if review_report_contract is not None else {}),
                 **({"worker_session_root": resume[0], "worker_pi_session_id": resume[1]} if resume else {}),
@@ -1845,6 +1860,9 @@ class WatchService:
             session = self.web_store.console_session(sid) if is_head else None
             # Promotion can remove the conversation while its head is still parking.
             parking = bool(session and session["status"] in {"hibernating", "hibernated"})
+            reload = self.web_store.q.session_reload(session_id=sid) if session else None
+            if reload and (reload.successor_id or (reload.error and not reload.checkpoint)):
+                reload = None
             if parking and self._finish_hibernation(sid, now):
                 finished.append({"activation_id": sid, "state": "hibernated"})
                 continue
@@ -1863,6 +1881,8 @@ class WatchService:
                 finished.append(await self.work.deliver(case, answer, now))
                 continue
             if summary is None:
+                if reload and not parking:
+                    self.web_store.reject_session_reload(sid, "The runner is no longer available")
                 self._idle_heads.pop(sid, None)
                 # The stop protocol closes listeners before it writes the exit receipt.
                 absent_since = (
@@ -1871,18 +1891,44 @@ class WatchService:
                     else datetime.fromisoformat(case.started_at)
                 )
                 if now - absent_since > STARTUP_GRACE:
-                    finished.append(await self.work.abandoned(case, now, f"runner is gone without {owed}"))
+                    if reload and reload.checkpoint:
+                        # Loss of the socket does not prove the writer has exited. Never enter
+                        # ordinary lost-head recovery, which can reclaim this checkout.
+                        with self.web_store.db:
+                            self.web_store.q.note_session_reload_wait(
+                                session_id=sid, error="Waiting for the retiring runner's exit receipt",
+                            )
+                    else:
+                        finished.append(await self.work.abandoned(case, now, f"runner is gone without {owed}"))
                 continue
             self._parking_missing_since.pop(sid, None)
             if parking:
                 if summary.get("phase") == "stopping":
                     continue
                 # A restart before the runner accepted the request, or a stop refused by its fence.
+                if reload and reload.checkpoint:
+                    self.web_store.reject_session_reload(sid, "The runner did not accept the reload stop", unpark=True)
+                    continue
                 self.web_store.set_session_status(sid, "running")
                 self._idle_heads.pop(sid, None)
+            if reload:
+                await self._reload_head(case, reload, summary, socket)
+                continue
             if detached_head and summary.get("initial_status") == "rejected":
                 finished.append(await self.close(sid, "failed", now, detail="runner rejected the initial prompt"))
                 continue
+            if is_head and summary.get("start_idle") and summary.get("initial_status") == "accepted":
+                # Recover a launch whose driver was restarted after Pi became ready but before
+                # it linked the handoff. A normal wake has no pending reload checkpoint.
+                handoff = self.web_store.q.pending_head_reload(job_id=self.job_id)
+                if (
+                    handoff
+                    and self.work.session_root_of(sid)
+                    == (self.work.session_root_of(handoff.session_id) or handoff.session_id)
+                    and summary.get("pi_session_id") == json.loads(handoff.settings)["pi_id"]
+                ):
+                    with self.web_store.db:
+                        self.web_store.q.complete_session_reload(session_id=handoff.session_id, successor_id=sid)
             self.audit.alias(sid, summary.get("agent_name"), now)
             failed_turn = settled_model_failure(summary)
             if failed_turn and not is_head and summary["budget"]["state"] == "within":
@@ -1948,6 +1994,66 @@ class WatchService:
         self.store.refresh_conversation_branch(
             self.web_store, config.repo_key, config.repo, self.job_id, branch, config.trusted_ref,
         )
+
+    async def _reload_head(self, case: Any, request: Any, summary: dict[str, Any], socket: Path) -> None:
+        """Park without initiating compaction; only the dispatcher may hand off the head."""
+        sid = case.activation_id
+        try:
+            if reload_idle_sequence(summary) != request.settled_sequence:
+                raise ValueError("Another turn took place; run /reload again when idle")
+            if self.web_store.conversation_finish_request(self.job_id, sid, parked=False):
+                raise ValueError("The conversation is already finishing")
+            settings = json.loads(request.settings)
+            root = self.work.session_root_of(sid) or sid
+            pi_id = settings["pi_id"]
+            if summary.get("pi_session_id") != pi_id:
+                raise ValueError("Pi is no longer on the saved session selected for /reload")
+            transcript = worker_pi_transcript(self.instance_root / "activations" / root / "pi-session", pi_id)
+            checkpoint = json.dumps(self.work.reload_checkout(transcript, pi_id))
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            self.web_store.reject_session_reload(sid, str(exc) or "Could not verify the live reload checkpoint")
+            return
+        if not self.web_store.begin_hibernation(
+            self.job_id,
+            sid,
+            reload_request=request.request_id,
+            checkpoint=checkpoint,
+        ):
+            self.web_store.reject_session_reload(sid, "The session is no longer idle or could not be parked")
+            return
+        try:
+            # Plain settled stop on older residents (which ignore the new guard). Neither
+            # version will abort a turn or start compaction. Keep the fence on lost ACKs.
+            with (self.instance_root / "release.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.web_store.reject_session_reload(
+                        sid, "A Firestorm deploy is in progress; retry /reload", unpark=True
+                    )
+                    return
+                result = await asyncio.wait_for(
+                    self.driver(socket).stop_after_settled(sid, reload_at=summary.get("settled_sequence")),
+                    timeout=5,
+                )
+            if result["status"] != "accepted":
+                self.web_store.reject_session_reload(sid, "Wait for Pi to finish compacting", unpark=True)
+        except RuntimeError as exc:
+            self.web_store.reject_session_reload(sid, str(exc), unpark=True)
+        except (OSError, TimeoutError):
+            pass  # Let the exit receipt or the next live summary resolve the uncertainty.
+
+    def reload_settings(self, sid: str, settings: dict[str, Any]) -> tuple[dict[str, Any], int | None]:
+        """Pick up settings applied after the snapshot but before the settled stop."""
+        model, compact = settings["model"], settings["compact_at_tokens"]
+        for event in self._runner_events(sid):
+            if event["sequence"] <= settings["sequence"]:
+                continue
+            if event["type"] == "chat_model_changed":
+                model = event["chat_model"]
+            elif event["type"] == "chat_settings_changed":
+                compact = event["compact_at_tokens"]
+        return model, compact
 
     async def _hibernate_if_idle(self, case: Any, summary: dict[str, Any], socket: Path, now: datetime) -> None:
         sid = case.activation_id
@@ -2024,7 +2130,9 @@ class WatchService:
             or receipt.get("stop_command_id") not in {f"hibernate:{sid}", f"stop:{sid}"}
         ):
             return False
-        if self.conversation and conversation_policy(self.conversation["mode"]).owns_worktree:
+        reload = self.web_store.q.session_reload(session_id=sid)
+        reloading = bool(reload and reload.checkpoint)
+        if not reloading and self.conversation and conversation_policy(self.conversation["mode"]).owns_worktree:
             parked = self.web_store.q.conversation_hibernation(session_id=sid)
             if parked and parked.checkout:
                 try:
@@ -2038,8 +2146,9 @@ class WatchService:
         self.web_store.recover_retired_agent_wakes(sid, runner_journal_path(root / sid))
         self.web_store.set_session_status(sid, "hibernated", ended_at=now.isoformat())
         (root / sid / "forge.json").unlink(missing_ok=True)
-        self.audit.release_all(sid, now, detail="hibernated after idle timeout")
-        self.work.finish(sid, "hibernated", now=now, detail="hibernated after idle timeout")
+        detail = "parked for /reload" if reloading else "hibernated after idle timeout"
+        self.audit.release_all(sid, now, detail=detail)
+        self.work.finish(sid, "hibernated", now=now, detail=detail)
         return True
 
     async def _restart_activation(self, activation_id: str, summary: dict[str, Any], socket: Path) -> str | None:

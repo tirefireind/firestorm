@@ -220,6 +220,10 @@ liveFeed(`/ws/jobs/${encodeURIComponent(owner)}/sessions?wakes=1`, {message: pac
   if (packet.type !== 'sessions') return;
   const id = focused || packet.current_session_id;
   const current = packet.sessions.find(session => session.id === id);
+  {% if session_pane %}
+  const retiring = packet.sessions.find(session => session.id === initial);
+  if (sessionPane.followReload(retiring?.reload, Boolean(focused))) return;
+  {% endif %}
   if ((current?.id ?? null) !== initial || (current?.status ?? null) !== initialStatus || terminal.has(packet.job_state) !== wasClosed) {
     location.reload();
     return;

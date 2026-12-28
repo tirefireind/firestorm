@@ -82,6 +82,15 @@ test('slash only triggers at a token boundary; prefixes rank ahead of descriptio
   assert.deepEqual(filterCommands(catalog, 'impossible'), []);
 });
 
+test('reload completes from the available live-session catalog', () => {
+  const c = composer();
+  c.completion.setCatalog([...catalog, {name: '/reload', insert: '/reload ', kind: 'command', description: 'Reload the runner'}]);
+  c.type('/rel');
+  assert.equal(c.selected().children[0].textContent, '/reload');
+  assert.equal(c.key('Tab'), true);
+  assert.equal(c.field.value, '/reload ');
+});
+
 test('arrows wrap and Tab inserts the active option without losing surrounding text', () => {
   const c = composer();
   c.type('  / leftover', 3);
@@ -140,7 +149,7 @@ test('the composer sends every command unchanged to one host endpoint and preser
     attempts.push([url, init]);
     return {ok: false, text: async () => JSON.stringify({error: 'Pi is busy', chat_model: {model: 'old'}})};
   };
-  for (const message of ['/compact', '/clear', '/model openai/new', '/status', '/help', '/goal new',
+  for (const message of ['/reload', '/compact', '/clear', '/model openai/new', '/status', '/help', '/goal new',
     '/subgoal list', '/inspect', '/skill:triage', '//model literal', 'ordinary chat']) {
     const result = await sendSessionMessage('sess/id', message, [], 'key', request);
     const [url, init] = attempts.pop();

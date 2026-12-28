@@ -503,6 +503,7 @@ class Runners:
 
         async def stop_after_settled(
             self, activation_id: str, *, hibernate_at: int | None = None, finish_handback: bool = False,
+            reload_at: int | None = None,
         ) -> dict:
             if activation_id not in self.runners.summaries:
                 raise ConnectionRefusedError("no runner")
@@ -515,6 +516,9 @@ class Runners:
                 assert summary["agent_phase"] == "settled" and summary["settled_sequence"] == hibernate_at
                 if summary.get("settled_model_error_sequence") and not finish_handback:
                     raise RuntimeError("Pi model turn failed; cannot hibernate")
+            if reload_at is not None:
+                assert reload_at == summary["settled_sequence"]
+                assert not summary.get("is_streaming")
             driver = self.runners.root / "driver" / activation_id
             driver.mkdir(parents=True, exist_ok=True)
             prefix = "stop" if hibernate_at is None else "hibernate"

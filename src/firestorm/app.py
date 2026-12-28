@@ -47,7 +47,7 @@ from firestorm.bundles.binding import applied_job_settings, available_templates,
 from firestorm.bundles.manifest import BundleError
 from firestorm.bundles.mirror import mirror
 from firestorm.bundles.reconcile import read_reconcile_state, reconcile_projects
-from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog
+from firestorm.chat_models import DEFAULT_CHAT_MODEL, EFFORT_LEVELS, PiModelCatalog, validate_chat_model
 from firestorm.commands_catalog import Command, console_commands, slash_command
 from firestorm.consultation import OwnerDecisionScope, advance_consultation, consultation_graph
 from firestorm.events_view import KINDS as EVENT_KINDS
@@ -97,7 +97,7 @@ from firestorm.runtime.boot_identity import current_boot_id, read_birth_marker, 
 from firestorm.runtime.journal import LIVE_ONLY_EVENTS, last_complete_line, runner_journal_path
 from firestorm.runtime.maintenance import owner_lock, web_owner_path
 from firestorm.runtime.paths import driver_directory
-from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended
+from firestorm.runtime.runner_client import RunnerClient, RunnerRejected, RunnerSuspended, reload_idle_sequence
 from firestorm.runtime.suspension import suspension_clock
 from firestorm.scoreboard import DEFAULT_WINDOW, WINDOWS, read_scoreboard, review_watches, waited
 from firestorm.store import (
@@ -1023,6 +1023,11 @@ class Runtime:
             and job_goal(self.store, session["job_id"]) is not None
         )
 
+    def _reload_available(self, session: dict[str, Any]) -> bool:
+        return session.get("task_ref") == f"goal:{session['job_id']}" and session_allows(
+            session["session_class"], session["status"], "continue_session"
+        )
+
     async def commands(self, session: dict[str, Any]) -> list[Command]:
         live = session["status"] == "running"
         reported = None
@@ -1032,12 +1037,44 @@ class Runtime:
             except (OSError, RuntimeError, ValueError):
                 pass  # Don't advertise a command this runner can't confirm it supports.
         commands = console_commands(runner=reported is not None, prime=self._goal_commands_available(session))
-        return sorted(commands + (reported or []), key=lambda command: (command["kind"], command["name"].casefold()))
+        if not self._reload_available(session):
+            commands = [command for command in commands if command["name"] != "/reload"]
+        # A resident from before /reload became reserved might report an extension of the same name.
+        commands.extend(command for command in reported or [] if command["name"] != "/reload")
+        return sorted(commands, key=lambda command: (command["kind"], command["name"].casefold()))
 
     async def _run_slash(
         self, session: dict[str, Any], name: str, arguments: str, message: str, key: str
     ) -> dict[str, Any]:
         sid, job = session["id"], session["job_id"]
+        if name == "/reload":
+            if arguments:
+                raise ValueError("Usage: /reload")
+            if session["status"] != "running":
+                raise ValueError("/reload needs a live session")
+            if not self._reload_available(session):
+                raise ValueError("/reload is only available on a conversation or storm head")
+            if self.session_paused(sid):
+                raise ValueError("Play the storm before running /reload")
+            if not self.driver_path or not (runner := self.runner_client(sid)):
+                raise ValueError("The session's runner or dispatcher is unavailable")
+            try:
+                summary = await asyncio.wait_for(runner.summary(), timeout=2)
+                sequence = reload_idle_sequence(summary)
+                snapshot = await asyncio.wait_for(runner.snapshot(), timeout=2)
+            except (OSError, RuntimeError, TimeoutError) as exc:
+                raise ValueError("/reload could not reach the live Pi runner") from exc
+            settings = {
+                "pi_id": snapshot.get("pi_session_id"),
+                "model": validate_chat_model(snapshot.get("chat_model")),
+                "compact_at_tokens": snapshot.get("compact_at_tokens"),
+                "sequence": snapshot["last_sequence"],
+            }
+            self.store.request_session_reload(job, sid, key, sequence, settings)
+            wake_dispatcher(self.driver_path.parent)
+            return {
+                "feedback": "Reload requested. Firestorm will reopen this session with refreshed tools and resources."
+            }
         if name == "/help":
             if arguments:
                 raise ValueError("Usage: /help")
@@ -1099,17 +1136,25 @@ class Runtime:
 
     async def message(self, session_id: str, message: str, key: str, uploads: list[dict[str, Any]]) -> dict[str, Any]:
         session = self.store.console_session(session_id)
+        command = slash_command(message)
+        if command and command[0] == "/reload":
+            if command[1]:
+                raise ValueError("Usage: /reload")
+            if not session or session["status"] != "running":
+                raise ValueError("/reload needs a live session")
         if not session or session["status"] not in {"running", "hibernating", "hibernated"}:
             raise ValueError("messages can only be sent to a live or hibernated agent session")
         conversation = self.store.conversation_for_job(session["job_id"])
         if conversation and conversation["state"] in CONVERSATION_END_STATES:
             raise ValueError("this conversation is closed")
-        if command := slash_command(message):
+        if command:
             if uploads:
                 raise ValueError("Remove attachments before running a session command")
             result = await self._run_slash(session, *command, message, key)
             return {"status": "rejected" if "error" in result else "handled", **result}
         if not conversation and session["status"] != "running":
+            if self.store.session_reload_status(session_id):
+                raise ValueError("This runner is reloading or has been replaced; send to the refreshed session")
             raise ValueError("this parked session no longer belongs to a conversation; send to a live session")
         if not message.strip() and not uploads:
             raise ValueError("message or attachment is required")
@@ -1136,14 +1181,17 @@ class Runtime:
                 **({"error": "runner previously rejected this message"} if existing["status"] == "rejected" else {}),
             }
         paused = self.session_paused(session_id)
-        self.store.q.insert_session_message(
-            idempotency_key=key,
-            session_id=session_id,
-            message=message,
-            status="queued" if paused else "sending",
-            attachments=json.dumps(attachments),
-        )
-        self.store.db.commit()
+        with self.store.q.transaction(mode="IMMEDIATE") as tx:
+            # An owner send may race the dispatcher's reload fence on another connection.
+            if tx.session(id=session_id).status != "running":
+                raise ValueError("The runner is no longer live; wait for the refreshed session")
+            tx.insert_session_message(
+                idempotency_key=key,
+                session_id=session_id,
+                message=message,
+                status="queued" if paused else "sending",
+                attachments=json.dumps(attachments),
+            )
         if paused:
             await self.emit(
                 session_id,
@@ -2772,7 +2820,10 @@ async def _session_pane(
     # A question is a message like any other: its link opens the log where it was asked.
     if focused and focus_event is None:
         focus_event = runtime.store.consultation_event_seq(session_id, focused["id"], focused["revision"])
-    history_url, session_ids = history_scope or (f"/api/sessions/{quote(session_id, safe='')}/events", [session_id])
+    history_url, session_ids = history_scope or (
+        f"/api/sessions/{quote(session_id, safe='')}/events",
+        runtime.store.reload_history(session_id),
+    )
     runtime.prepare_transcript(session_ids)
     through = focus_event + 1 if isinstance(focus_event, int) else None
     history = await _read_in_worker(
@@ -2858,6 +2909,7 @@ async def _session_pane(
         "compact_at_tokens": compact_at_tokens,
         "chat_settings_live": session["status"] == "running",
         "activity": activity,
+        "reload": _reload_status(job["id"], session_id),
         "live": session["status"] == "running",
         "parked": session["status"] in {"hibernating", "hibernated"},
         "messageable": session["status"] == "running"
@@ -2988,10 +3040,9 @@ async def session_events(request: Request) -> JSONResponse:
         before = session_transcript.parse_before(raw_before)
     except ValueError:
         return JSONResponse({"error": "invalid history cursor"}, status_code=400)
-    runtime.prepare_transcript([session_id])
-    return JSONResponse(
-        await _read_in_worker(lambda store, _: session_transcript.history(store, [session_id], before=before))
-    )
+    scope = runtime.store.reload_history(session_id)
+    runtime.prepare_transcript(scope)
+    return JSONResponse(await _read_in_worker(lambda store, _: session_transcript.history(store, scope, before=before)))
 
 
 async def session_context_usage(request: Request) -> JSONResponse:
@@ -3573,6 +3624,13 @@ async def websocket(ws: WebSocket) -> None:
         await ws.close(code=4400)
 
 
+def _reload_status(job_id: str, session_id: str) -> dict[str, Any] | None:
+    status = runtime.store.session_reload_status(session_id)
+    if status and (successor := status.get("successor_id")):
+        status["url"] = runtime.store.session_url(job_id, successor)
+    return status
+
+
 async def job_sessions_websocket(ws: WebSocket) -> None:
     """Stream persisted session status/activity across dispatcher and web processes."""
     job_id = ws.path_params["job_id"]
@@ -3589,6 +3647,12 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
         nonlocal previous
         job_state = (runtime.store.job(job_id) or {}).get("state")
         rows = _sidebar_job_sessions(job_id, job_state)
+        reloads = {
+            row.session_id: _reload_status(job_id, row.session_id)
+            for row in runtime.store.q.job_session_reload_ids(job_id=job_id)
+        }
+        for row in rows:
+            row["reload"] = reloads.get(row["id"])
         sessions = [
             {
                 key: row[key]
@@ -3614,6 +3678,7 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
                     "attention_count",
                     "attention_question_id",
                     "question_wait_state",
+                    "reload",
                 )
             }
             for row in map(legacy_session_fields, rows)
@@ -3632,6 +3697,7 @@ async def job_sessions_websocket(ws: WebSocket) -> None:
                 row["question_wait_state"],
                 row["activity"]["phase"],
                 row["activity"]["label"],
+                row["reload"],
             )
             for row in rows
         ]

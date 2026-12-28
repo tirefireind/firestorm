@@ -27,6 +27,7 @@
     liveFeed({{ ('/ws/jobs/' ~ job['id']|urlencode ~ '/sessions')|tojson }}, {message: packet => {
       if (packet.type !== 'sessions') return;
       const current = packet.sessions.find(session => session.id === {{ session_pane.session['id']|tojson }});
+      if (sessionPane.followReload(current?.reload, true)) return;
       if (current && current.status !== {{ session_pane.session['status']|tojson }}) location.reload();
       else sessionPane.updateActivity(current?.activity);
     }});

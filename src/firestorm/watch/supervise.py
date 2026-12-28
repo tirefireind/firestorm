@@ -65,6 +65,7 @@ from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_
 from firestorm.plugins.midden import Span
 from firestorm.plugins.saved import SEARCH
 from firestorm.runtime.activation import prime_harness_digests
+from firestorm.runtime.paths import control_cwd, saved_transcript_cwd, worker_pi_transcript
 from firestorm.runtime.runner_client import settled_model_failure
 from firestorm.topics import TopicStore
 from firestorm.trackers.tattle import TattleError
@@ -555,6 +556,7 @@ class Supervising:
                 self.records.event(self.config.id, f"Task {row.task}: {detail}.", datetime.now(timezone.utc))
         elif (
             not self._heads_running()
+            and not self.service.web_store.q.pending_head_reload(job_id=self.config.id)
             and not (self.service.conversation and self.config.interactive)
             and not self.service.web_store.fork_metadata(self.config.id)
             and not (
@@ -3037,11 +3039,21 @@ class Supervising:
             return None  # The retiring runner may still be writing the shared Pi session.
         store = self.service.web_store
         conversation = bool(self.service.conversation)
+        reload = store.q.pending_head_reload(job_id=self.config.id)
+        if reload:
+            predecessor = self.records.head(reload.session_id)
+            if predecessor and predecessor.goal_digest == self._goal_digest():
+                previous = predecessor
+            else:
+                store.reject_session_reload(reload.session_id, "The goal changed before the session could reload")
+                reload = None
         state = previous.state if previous else ""
         sleeping = conversation and state == "hibernated"
         finished = not conversation and state == "finished"
-        wake = (sleeping and store.conversation_wake_pending(self.config.id)) or (
-            (sleeping or finished) and store.has_due_head_wake(self.config.id, now)
+        wake = (
+            bool(reload)
+            or (sleeping and store.conversation_wake_pending(self.config.id))
+            or ((sleeping or finished) and store.has_due_head_wake(self.config.id, now))
         )
         # Only the latest head says whether the storm is done. An exact wake does not need work history.
         inspect = finished and not wake
@@ -3068,10 +3080,16 @@ class Supervising:
                 storms.PAUSED,
             ):
                 return {"activation_id": None, "reason": "the conversation is closed or paused"}
+            if reload and self.service.web_store.job(self.config.id)["state"] not in {"running", "needs_owner"}:
+                return {"activation_id": None, "reason": "the job is closed or paused"}
             try:
-                return await self._start_head(previous, now)
+                result = await self._start_head(previous, now, reload=reload)
             except CheckoutError as exc:
-                return {"activation_id": None, "reason": f"checkout failed: {exc}"[:300]}
+                result = {"activation_id": None, "reason": f"checkout failed: {exc}"[:300]}
+            if reload and not result["activation_id"]:
+                with store.db:
+                    store.q.note_session_reload_wait(session_id=reload.session_id, error=result["reason"])
+            return result
 
         return Request(
             job_id=self.config.id,
@@ -3171,7 +3189,19 @@ class Supervising:
                 break
         return None
 
-    async def _start_head(self, previous: Any, now: datetime) -> dict[str, Any]:
+    def reload_checkout(self, transcript: Path, pi_id: str) -> list[str | int]:
+        """Pin the actual retained workspace, never run Git against runner-controlled state."""
+        cwd = saved_transcript_cwd(transcript, pi_id)
+        candidates = (self.root / "head", self.storm_root / "head")
+        path = next((p for p in candidates if not p.is_symlink() and str(p.resolve()) == cwd), None)
+        if path is None and cwd == str(control_cwd(transcript.parent).resolve()):
+            path = self._head_worktree(prefer_existing=True)
+        if path is None or not path.is_dir() or path.is_symlink():
+            raise CheckoutError("Pi's saved workspace is not the retained head checkout")
+        stat = path.stat()
+        return [str(path), stat.st_dev, stat.st_ino]
+
+    async def _start_head(self, previous: Any, now: datetime, *, reload: Any = None) -> dict[str, Any]:
         config = self.config
         conversation = self.service.conversation
         heads = self.records.heads(config.id)
@@ -3187,7 +3217,22 @@ class Supervising:
         parked = self._parked_checkout(heads, previous) if config.interactive and conversation and previous else None
         resume_checkout = None
         worktree = self.root / "head"
-        if fork:
+        model, compact_at = config.chat_model, config.compact_at_tokens
+        if reload:
+            workspace = json.loads(reload.checkpoint)
+            settings = json.loads(reload.settings)
+            pi_id = settings["pi_id"]
+            session_dir = self.service.instance_root / "activations" / previous.session_root / "pi-session"
+            try:
+                transcript = worker_pi_transcript(session_dir, pi_id)
+                if self.reload_checkout(transcript, pi_id) != workspace:
+                    raise CheckoutError("the retained reload checkout changed")
+            except (OSError, ValueError) as exc:
+                raise CheckoutError(str(exc)) from exc
+            worktree = Path(workspace[0])
+            trunk_sha, branch, start_idle = None, None, True
+            model, compact_at = self.service.reload_settings(reload.session_id, settings)
+        elif fork:
             # Resume the independent local snapshot as-is. In particular, never fetch
             # or check out through an actor-writable Git config/hook on the host.
             # Such a callback would run outside the actor's credential/mount boundary.
@@ -3237,9 +3282,10 @@ class Supervising:
                 if conversation and conversation_policy(conversation["mode"]).owns_worktree:
                     self.service.refresh_conversation_branch(branch)
         root = previous.session_root if previous else ""
-        saved = self.service.saved_session(root) if root else None
+        saved = pi_id if reload else self.service.saved_session(root) if root else None
         attempt = len(heads) + 1
-        activation_id = self.service.activation_id("sv", 0, resume_checkout.sha if resume_checkout else trunk_sha, attempt)
+        pin = "resume" if reload else resume_checkout.sha if resume_checkout else trunk_sha
+        activation_id = self.service.activation_id("sv", 0, pin, attempt)
         context = dict(
             job=config.id,
             title=config.title,
@@ -3256,7 +3302,7 @@ class Supervising:
             slots=config.slots,
             resumed=bool(saved),
             local_only=bool(fork),
-            state="" if conversation or config.interactive else self._state(now),
+            state="" if start_idle or conversation or config.interactive else self._state(now),
         )
         # It is told its subgoals as they stand now; a later restatement is told as superseding them.
         self._told_subgoals = config.subgoals
@@ -3342,8 +3388,8 @@ class Supervising:
             unsandboxed=config.apex and not (fork or conversation_settings.get("created_by")),
             root_id=root_id,
             actor_override=actor,
-            model_override=config.chat_model,
-            compact_at_tokens=config.compact_at_tokens,
+            model_override=model,
+            compact_at_tokens=compact_at,
             # A fresh session is shown what the director attached; a continued one already has it.
             attachments=list(config.attachments) if config.attachments and not saved and not start_idle else None,
             prompt_override=prompt,
@@ -3353,6 +3399,11 @@ class Supervising:
         )
         if reason:
             return {"activation_id": None, "reason": reason}
+        if reload:
+            with self.service.web_store.db:
+                self.service.web_store.q.complete_session_reload(
+                    session_id=reload.session_id, successor_id=activation_id
+                )
         if not conversation and not config.interactive:
             self._announced_allocation = self._allocation_guidance()
         return {
@@ -3414,7 +3465,7 @@ class Supervising:
         except (OSError, ConnectionError, RuntimeError):
             return
         phase = summary.get("agent_phase")
-        ready = self.service.conversation and phase == "idle" and summary.get("activation_started")
+        ready = phase == "idle" and summary.get("start_idle") and summary.get("activation_started")
         if (phase != "settled" and not ready) or summary.get("is_streaming"):
             return
         if await self._refresh_head_harness(activation, driver, now):

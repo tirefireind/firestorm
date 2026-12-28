@@ -49,6 +49,7 @@ class FakePi:
                         {"name": "firestorm-notice", "source": "extension"},
                         {"name": "firestorm-context-notice", "source": "extension"},
                         {"name": "model", "source": "extension"},
+                        {"name": "reload", "source": "extension"},
                         {"name": "bad name", "source": "extension"},
                         {"name": "not-loaded", "source": "other"},
                         {"name": "skill:triage", "source": "skill", "description": "Triage\n work", "path": "/private"},
@@ -187,9 +188,16 @@ def test_composer_messages_dispatch_slash_commands_without_user_turns(tmp_path, 
             assert (await client.post("/api/agents", json={"task": "/model openai/new"})).status_code == 409
             catalog = (await client.get(f"/api/commands?session_id={sid}")).json()
             names = {entry["name"] for entry in catalog}
-            assert names == {"/model", "/compact", "/status", "/help", "/review", "/inspect", "/skill:triage"} | (
-                {"/goal", "/subgoal"} if prime else set()
-            )
+            assert names == {
+                "/model",
+                "/compact",
+                "/reload",
+                "/status",
+                "/help",
+                "/review",
+                "/inspect",
+                "/skill:triage",
+            } | ({"/goal", "/subgoal"} if prime else set())
             assert {item["name"]: item for item in catalog}["/skill:triage"] == {
                 "name": "/skill:triage",
                 "insert": "/skill:triage ",
@@ -198,6 +206,7 @@ def test_composer_messages_dispatch_slash_commands_without_user_turns(tmp_path, 
             }
             assert (await send("/help"))["commands"] == catalog
             assert "slash-head" in (await send("/status"))["feedback"]
+            assert (await send("/reload extra", 409))["error"] == "Usage: /reload"
             assert "Start a separate conversation" in (await send("/clear", 409))["error"]
             for name in (
                 "/not-loaded",

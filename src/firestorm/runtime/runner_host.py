@@ -23,7 +23,7 @@ from typing import Any
 from firestorm.activity import activity_for_event, is_test_command
 from firestorm.chat_models import EFFORT_LEVELS, MODEL_USAGE, parse_model_switch, pi_chat_model
 from firestorm.commands_catalog import CONTEXT_NOTICE_COMMAND, NOTICE_COMMAND, RESERVED, runner_commands, slash_command
-from firestorm.plugins.agent import RUNNER_HOST_DEFAULT_SESSION_CLASS, profile_for
+from firestorm.plugins.agent import RUNNER_HOST_DEFAULT_SESSION_CLASS, goal_session_routing, profile_for
 from firestorm.runtime.attachments import (
     ATTACHED_FILE_END,
     IMAGE_ONLY_PROMPT,
@@ -52,7 +52,14 @@ from firestorm.runtime.control_sandbox import (
 from firestorm.runtime.handoff import PhaseHandoff, validate_handoff_tools
 from firestorm.runtime.journal import CLEAR_FIRST_OUTPUT_EVENTS, EventJournal, durable_runner_event, is_assistant_delta
 from firestorm.runtime.live_transcript import LiveTranscript, complete_offset
-from firestorm.runtime.paths import ACTIVATION_BAZEL_CACHE_DIR, session_files, valid_pi_session_id, worker_pi_transcript
+from firestorm.runtime.paths import (
+    ACTIVATION_BAZEL_CACHE_DIR,
+    saved_transcript_cwd,
+    session_files,
+    valid_pi_session_id,
+    worker_pi_transcript,
+)
+from firestorm.runtime.pi_resources import valid_staged_extension
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.pi_session_fork import fork_pi_session
 from firestorm.runtime.suspension import suspension_clock
@@ -274,22 +281,6 @@ def firestorm_extension(pi_args: list[str]) -> Path | None:
     return Path(paths[0]) if paths else None
 
 
-def _saved_transcript_cwd(transcript: Path, session_id: str) -> str | None:
-    """Validate an exact resume without changing any indexed byte offsets."""
-    with transcript.open("rb") as source:
-        try:
-            header = json.loads(source.readline())
-        except ValueError:
-            raise ValueError("saved Pi transcript has an invalid header") from None
-    if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != session_id:
-        raise ValueError("saved Pi transcript header does not match the selected session ID")
-    # Pi migrates older versions in place on open. An exact resume must not do that.
-    if header.get("version") != 3:
-        raise ValueError("saved Pi transcript is not in append-only Pi session format (version 3)")
-    cwd = header.get("cwd")
-    return cwd if isinstance(cwd, str) else None
-
-
 QueueEntry = tuple[str | None, str]  # a held prompt's send key (if the runner sent it) and its text
 
 
@@ -402,6 +393,7 @@ class RunnerHost:
         activation_token_file: Path | None = None,
         executable: str = "pi",
         extra_args: tuple[str, ...] = (),
+        head_extensions: tuple[Path, ...] = (),
         resume_pi_session_id: str | None = None,
         phase_handoff: PhaseHandoff | None = None,
         request_parameters_json: str = "{}",
@@ -501,6 +493,19 @@ class RunnerHost:
         self.bazel_cache_dir = bazel_cache_dir
         self.cache_root = cache_root
         self.readable_paths = tuple(readable_paths)
+        if head_extensions and (
+            not task_ref
+            or not task_ref.startswith("goal:")
+            or not goal_session_routing(session_class).receiver
+            or "--no-tools" in extra_args
+            or canonical_workspace
+            or phase_handoff is not None
+            or not all(
+                valid_staged_extension(path, journal_path.parent, self.readable_paths) for path in head_extensions
+            )
+        ):
+            raise ValueError("Operator Pi extensions must be staged and mounted for a tool-enabled resident goal head")
+        self.head_extensions = head_extensions
         if ledger_home is not None and not profile.allows("ledger"):
             raise ValueError("a ledger home is for a supervisor and its menders")
         self.ledger_home = ledger_home
@@ -554,8 +559,14 @@ class RunnerHost:
         secrets = forge.pop("secrets", {})
         worktree = cwd if profile.allows("checkout_credentials") else None
         self.credential_env = {**secrets, **forge_environment(forge, worktree=worktree)}
-        if start_idle and profile.lifecycle != "conversation":
-            raise ValueError("only conversation runners can start idle")
+        if (
+            start_idle
+            and profile.lifecycle != "conversation"
+            and not (
+                profile.allows("stable_head") and task_ref and task_ref.startswith("goal:") and resume_pi_session_id
+            )
+        ):
+            raise ValueError("only conversations and continuing goal heads can start idle")
         self.session_class = session_class
         self.profile = profile
         self.allow_restart = allow_restart
@@ -1030,12 +1041,13 @@ class RunnerHost:
             # give the dispatcher a durable settlement to drive forward.
             await self._on_pi_event({"type": "agent_settled", "aborted": True, "source": "runner_recovery"})
         self._reach_budget()
-        if not self.start_idle:
-            if self._activation_started_at is None:
-                started_at = datetime.fromisoformat(started["recorded_at"])
-                self._unprompted_watchdog = asyncio.create_task(self._watch_unprompted(started_at))
-            elif "max_elapsed_seconds" in self.budget:
-                self._budget_watchdog = asyncio.create_task(self._watch_budget_elapsed())
+        started_at = datetime.fromisoformat(started["recorded_at"])
+        if self.start_idle and "max_elapsed_seconds" in self.budget and self._activation_started_at is None:
+            self._activation_started_at = started_at
+        if self._activation_started_at is None and not self.start_idle:
+            self._unprompted_watchdog = asyncio.create_task(self._watch_unprompted(started_at))
+        elif self._activation_started_at is not None and "max_elapsed_seconds" in self.budget:
+            self._budget_watchdog = asyncio.create_task(self._watch_budget_elapsed())
         self.control_server = await asyncio.start_unix_server(
             self._control_client, path=self.control_socket, limit=MAX_COMMAND_BYTES + 1
         )
@@ -1067,10 +1079,12 @@ class RunnerHost:
         if phase2 and self._pi_cwd is not None and self._pi_cwd != pi_cwd:
             raise RuntimeError("phase handoff cannot change Pi's working directory")
         self._pi_cwd = pi_cwd
-        resume_args = args
+        # Separate from the installed extension used to construct the sandbox. These
+        # paths are already included under the activation's read-only resource mount.
+        resume_args = (*args, *(part for path in self.head_extensions for part in ("--extension", str(path))))
         resume_in_cwd = None
         if transcript is not None and expected_id is not None:
-            saved_cwd = _saved_transcript_cwd(transcript, expected_id)
+            saved_cwd = saved_transcript_cwd(transcript, expected_id)
             if saved_cwd and saved_cwd != str(pi_cwd):
                 if phase2:
                     raise RuntimeError("phase handoff transcript has a different working directory")
@@ -1202,6 +1216,10 @@ class RunnerHost:
         result["phase"] = self._phase
         result["is_streaming"] = bool(self._state.get("isStreaming", False))
         result["active_tools"] = len(self._active_tools)
+        result["compacting"] = bool(
+            self._compaction_task or self._compaction_shutdown or self._state.get("isCompacting")
+        )
+        result["switching_model"] = self._model_switching
         result["pending_messages"] = self._has_unsettled_input()
         result["pi_session_id"] = self._state.get("sessionId")
         result["role"] = self.session_class
@@ -1636,7 +1654,7 @@ class RunnerHost:
         with tempfile.TemporaryDirectory(dir=self.session_dir) as temp:
             staging = Path(temp) / "fork.jsonl"
             session_id = fork_pi_session(source, staging, source_end_offset=end_offset, rewrite_opening_user=rewrite)
-            if _saved_transcript_cwd(staging, session_id) != str(self._pi_cwd):
+            if saved_transcript_cwd(staging, session_id) != str(self._pi_cwd):
                 raise ValueError("Pi handoff source changed its working directory")
             staging.rename(self.session_dir / f"fork_{session_id}.jsonl")
         return session_id
@@ -2145,6 +2163,8 @@ class RunnerHost:
             raise ValueError("Slash commands need a live Pi session")
         name, arguments = command
         async with self._slash_lock:
+            if self._phase != "running":
+                raise ValueError("Slash commands need a live Pi session")
             if suspension_clock(self.journal.path.parent)[0] and not (name == "/model" and not arguments):
                 raise RuntimeError("Play the storm before running this command")
             if name == "/model":
@@ -2642,10 +2662,13 @@ class RunnerHost:
 
     def request_stop_after_settled(
         self, command_id: str, *, hibernate_at: int | None = None, finish_handback: bool = False,
+        reload_at: int | None = None,
     ) -> dict[str, Any]:
         """Fence new messages and durably request shutdown of a settled Pi turn."""
         if type(finish_handback) is not bool or (finish_handback and hibernate_at is None):
             raise ValueError("finish handback requires a hibernation sequence")
+        if reload_at is not None and hibernate_at is not None:
+            raise ValueError("reload and automatic hibernation are different stop modes")
         prefix = "hibernate" if hibernate_at is not None else "stop"
         if command_id != f"{prefix}:{self.activation_id}":
             raise ValueError("stop command ID must match activation")
@@ -2674,6 +2697,16 @@ class RunnerHost:
             or suspension_clock(self.journal.path.parent)[0]
         ):
             raise RuntimeError("Pi did not stay idle")
+        if reload_at is not None and (
+            type(reload_at) is not int
+            or reload_at != self._last_settled_sequence
+            or suspension_clock(self.journal.path.parent)[0]
+            or self._active_tools
+            or self._pending_causal_command
+            or self._state.get("isCompacting")
+            or self._summary["budget"]["state"] != "within"
+        ):
+            raise RuntimeError("Pi did not stay idle for /reload")
         if self._summary["budget"]["state"] == "stop_uncertain":
             raise RuntimeError("Pi budget stop is uncertain")
         if self._interrupt and self._interrupt["state"] != "confirmed":
@@ -2796,6 +2829,7 @@ class RunnerHost:
                 result = self.request_stop_after_settled(
                     request.get("command_id"), hibernate_at=request.get("hibernate_at"),
                     finish_handback=request.get("finish_handback", False),
+                    reload_at=request.get("reload_at"),
                 )
                 stop_accepted = result["status"] == "accepted"
                 await self._line(writer, {"ok": True, **result})

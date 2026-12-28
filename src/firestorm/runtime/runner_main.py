@@ -28,6 +28,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--activation-token-file", required=True, type=Path)
     parser.add_argument("--pi", default="pi", dest="executable")
     parser.add_argument("--pi-arg", action="append", default=[])
+    parser.add_argument("--head-extension", action="append", type=Path, default=[])
     parser.add_argument("--resume-pi-session-id", help="open the exact saved Pi transcript in --session-dir")
     parser.add_argument("--system-prompt-file", type=Path, help="activation-private UTF-8 system prompt addendum")
     parser.add_argument("--phase-handoff-file", type=Path, help="activation-private JSON phase handoff specification")
@@ -110,6 +111,7 @@ async def _run(args: argparse.Namespace) -> None:
         activation_token_file=args.activation_token_file,
         executable=args.executable,
         extra_args=extra_args,
+        head_extensions=tuple(args.head_extension),
         resume_pi_session_id=args.resume_pi_session_id,
         phase_handoff=PhaseHandoff.from_json(args.phase_handoff_file.read_text()) if args.phase_handoff_file else None,
         request_parameters_json=args.request_parameters_json,

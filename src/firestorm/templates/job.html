@@ -357,6 +357,7 @@ liveFeed(`/ws/jobs/${encodeURIComponent(jobId)}/sessions`, {
     {% if session_pane %}
     const current = packet.sessions.find(session => session.id === selected);
     if (!current) { closeChat(); return; }
+    if (sessionPane.followReload(current.reload, true)) return;
     if (current.status !== selectedStatus) {
       if (current.status !== 'archived') { location.reload(); return; }
       // A worker finishing must not reset the open Details drawer or its ledger form.

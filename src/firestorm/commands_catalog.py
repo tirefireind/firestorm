@@ -15,6 +15,7 @@ class Command(TypedDict):
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}")
 CONSOLE_COMMANDS = {
+    "/reload": "Reload an idle conversation or storm head without starting a new turn.",
     "/compact": "Compact the conversation context with Pi.",
     "/model": "Show or switch the active model: /model provider/model [effort].",
     "/status": "Show the current session status.",

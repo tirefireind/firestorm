@@ -39,7 +39,8 @@ from firestorm.runtime.journal import EventJournal
 from firestorm.runtime.runner_host import RunnerHost
 from firestorm.statechart import StateChart
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
-from firestorm.watch import commands, config as watch_config, supervise
+from firestorm.watch import commands, supervise
+from firestorm.watch import config as watch_config
 from firestorm.watch.config import TEXT_ONLY_MODE, AssignmentAllocation
 from firestorm.watch.lifecycle import collect_worktrees
 from firestorm.watch.scheduler import Scheduler
@@ -964,6 +965,195 @@ def test_idle_chat_hibernates_and_resumes_without_an_extra_prompt(tmp_path, monk
                 assert not rig.runners.messages
     finally:
         runtime.store.db.close()
+
+
+@pytest.mark.parametrize("prime", [False, True], ids=["conversation", "prime"])
+def test_live_reload_relaunches_from_the_retained_workspace_and_transcript(tmp_path, monkeypatch, prime):
+    rig = Rig(tmp_path, apex=prime)
+    job = (
+        "sv-netauth"
+        if prime
+        else commands.create_agent(
+            rig.web,
+            mode="implementer",
+            task="Pair on the adapter.",
+        )["job_id"]
+    )
+    initial_manifest = tmp_path / "actions-old.json"
+    refreshed_manifest = tmp_path / "actions-new.json"
+    service = rig.make(job)
+    if prime:
+        monkeypatch.setattr(service, "_actions_manifest", lambda *_args, **_kw: initial_manifest)
+    rig.tick(0, service)
+    [initial] = rig.runners.launched
+    sid, workspace = initial["activation_id"], initial["cwd"]
+    workspace.mkdir(parents=True, exist_ok=True)
+    scratch = workspace / "uncommitted"
+    scratch.write_text("keep this change")
+    before_checkouts = list(rig.checkout.trees)
+    transcript = _saved_chat(tmp_path, sid)
+    pi_id = transcript.stem.split("_", 1)[1]
+    before = json.dumps({"type": "session", "version": 3, "id": pi_id, "cwd": str(workspace)}) + "\n"
+    before += (
+        json.dumps(
+            {
+                "type": "message",
+                "id": "earlier",
+                "parentId": None,
+                "message": {
+                    "role": "user",
+                    "content": "Retain this conversation.",
+                    "timestamp": 1,
+                },
+            }
+        )
+        + "\n"
+    )
+    transcript.write_text(before)
+
+    rig.settle(sid)
+    choice = {"provider": "anthropic", "model": "claude-sonnet-4-6", "thinking": "low"}
+    rig.runners.summaries[sid].update(
+        phase="running",
+        settled_sequence=1,
+        pi_session_id=pi_id,
+        chat_model=choice,
+        compact_at_tokens=65_000,
+    )
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(tmp_path))
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(
+        runtime, "runner_client", lambda s: rig.runners.messenger(s) if s in rig.runners.summaries else None
+    )
+    monkeypatch.setattr(app_module, "runtime", runtime, raising=False)
+    with closing(runtime.store.db):
+        question = asyncio.run(
+            runtime.question(
+                job,
+                "Scope?",
+                "Should we include cleanup?",
+                session_id=sid,
+                details={
+                    "decision_needed": "Choose the adapter scope",
+                    "options": [
+                        {"id": "include", "label": "Include", "consequence": "Clean up tests", "recommended": True},
+                        {"id": "omit", "label": "Omit", "consequence": "Keep it focused"},
+                    ],
+                },
+            )
+        )
+        assert "Reload requested" in asyncio.run(runtime.message(sid, "/reload", "reload-head", []))["feedback"]
+        assert (tmp_path / "dispatch.wake").exists()
+        rig.tick(1, service, sweep=False)
+        assert rig.runners.stopped == [sid]
+        assert rig.web.console_session(sid)["status"] == "hibernating"
+        if not prime:
+            queued = asyncio.run(runtime.message(sid, "Continue after the reload.", "queued-during-reload", []))
+            assert queued["status"] == "queued"
+
+        # Replace the dispatcher and bundle while the predecessor's exit receipt is unread.
+        (tmp_path / "pi-resources.json").write_text(
+            json.dumps(
+                {
+                    service.config.repo_key: {
+                        "skills": ["docs/skill/SKILL.md"],
+                        "prompt_templates": ["docs/check.md"],
+                        "extensions": ["local.ts"],
+                    }
+                }
+            )
+        )
+        service = rig.make(job)
+        if prime:
+            monkeypatch.setattr(service, "_actions_manifest", lambda *_args, **_kw: refreshed_manifest)
+            # A disconnected predecessor still owns this transcript until its stop receipt arrives.
+            exit_receipt = tmp_path / "driver" / sid / "exit.json"
+            receipt = exit_receipt.read_text()
+            exit_receipt.unlink()
+            rig.tick(2, service, sweep=False)
+            rig.tick(1000, service, sweep=False)
+            assert rig.web.console_session(sid)["status"] == "hibernating"
+            assert rig.web.session_reload_status(sid)["pending"]
+            assert len(rig.runners.launched) == 1
+            exit_receipt.write_text(receipt)
+        result = rig.tick(1001 if prime else 2, service, sweep=False)
+        assert not result.get("admission_failed"), [r["reason"] for r in result.get("admission_failed", [])]
+        _, replacement = rig.runners.launched
+        successor = replacement["activation_id"]
+        assert replacement["campaign_id"] == job
+        assert replacement["start_idle"] and successor not in rig.runners.prompts
+        assert replacement["cwd"] == workspace and scratch.read_text() == "keep this change"
+        assert rig.checkout.trees == before_checkouts
+        assert replacement["worker_session_root"] == sid
+        assert replacement["worker_pi_session_id"] == pi_id and transcript.read_text() == before
+        assert {key: replacement["model_config"][key] for key in choice} == choice
+        assert replacement["compact_at_tokens"] == 65_000
+        assert [skill.entry for skill in replacement["head_resources"].skills] == [Path("docs/skill/SKILL.md")]
+        assert replacement["head_resources"].prompt_templates == (Path("docs/check.md"),)
+        assert replacement["head_resources"].extensions == (Path("local.ts"),)
+        if prime:
+            assert initial["actions_manifest"] == initial_manifest
+            assert replacement["actions_manifest"] == refreshed_manifest
+        else:
+            assert rig.web.q.session_message(idempotency_key="queued-during-reload").session_id == successor
+        assert rig.web.reload_history(successor) == [sid, successor]
+        assert app_module._reload_status(job, sid)["successor_id"] == successor
+        assert rig.web.consultation_for_session(successor)["id"] == question
+        if prime:
+            # A's reply arrives while its first replacement (B) is parking for another reload.
+            rig.runners.summaries[successor].update(
+                settled_sequence=1,
+                pi_session_id=pi_id,
+                chat_model=choice,
+                compact_at_tokens=65_000,
+            )
+            asyncio.run(runtime.message(successor, "/reload", "reload-again", []))
+            rig.tick(1002, service, sweep=False)
+            assert rig.web.console_session(successor)["status"] == "hibernating"
+        asyncio.run(runtime.reply(job, "Keep the change focused", "answer-reload", consultation_id=question))
+        runtime.store.settle_owner_waits()
+        if prime:
+            reply = runtime.store.q.reply(idempotency_key="answer-reload")
+            assert reply.status == "queued" and reply.delivery_session_id is None
+            assert runtime.store.claim_consultation_reply(successor, "answer-reload") is None
+            rig.tick(1003, service, sweep=False)
+            final = rig.runners.launched[-1]["activation_id"]
+            assert final != successor
+            assert set(rig.web.reload_history(final)) == {sid, successor, final}
+            successor = final
+        assert runtime.store.claim_consultation_reply(successor, "answer-reload")["session_id"] == sid
+
+
+@pytest.mark.parametrize("reason", ["streaming", "compacting", "mid_turn", "paused", "hibernated", "archived"])
+def test_reload_refuses_unavailable_or_busy_runner(tmp_path, monkeypatch, reason):
+    rig = Rig(tmp_path)
+    sid = rig.start()
+    rig.settle(sid)
+    job = "sv-netauth"
+    summary = rig.runners.summaries[sid]
+    summary.update(phase="running", settled_sequence=1)
+    expected = "idle"
+    if reason == "streaming":
+        summary["is_streaming"] = True
+    elif reason == "compacting":
+        summary["compacting"] = True
+    elif reason == "mid_turn":
+        summary["pending_messages"] = True
+    elif reason == "paused":
+        storms.pause(rig.web, job)
+        expected = "Play the storm"
+    else:
+        rig.web.set_session_status(sid, reason)
+        expected = "live session"
+    monkeypatch.setenv("FIRESTORM_STATE", str(tmp_path / "web.sqlite3"))
+    monkeypatch.setenv("FIRESTORM_INSTANCE_ROOT", str(tmp_path))
+    runtime = app_module.Runtime()
+    monkeypatch.setattr(runtime, "runner_client", rig.runners.messenger)
+    with closing(runtime.store.db), pytest.raises(ValueError, match=expected):
+        asyncio.run(runtime.message(sid, "/reload", "reload-head", []))
+    assert rig.web.q.session_reload(session_id=sid) is None
+    assert not rig.runners.stopped
 
 
 def test_chat_model_switch_survives_hibernation_with_the_same_dispatcher(tmp_path):

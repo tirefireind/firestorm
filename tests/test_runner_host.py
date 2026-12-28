@@ -27,6 +27,7 @@ import firestorm.runtime.pi_rpc as pi_rpc_module
 import firestorm.runtime.runner_host as runner_host_module
 from firestorm import storms
 from firestorm.app import Runtime
+from firestorm.commands_catalog import runner_commands
 from firestorm.driver import main as dispatch
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.runtime import activation as activation_module
@@ -38,6 +39,7 @@ from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal, runner_journal_path
 from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES, LiveTranscript
 from firestorm.runtime.paths import control_cwd
+from firestorm.runtime.pi_resources import HeadPiResources, SkillBinding, head_pi_resources, stage_head_pi_resources
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, RunnerSuspended, RunnerUnsupported
 from firestorm.runtime.runner_host import RunnerHost, _queue_entries, _queued_prompts, run_host
@@ -1020,6 +1022,248 @@ def test_exact_pi_resume_verifies_the_id_and_file(tmp_path, monkeypatch, version
         assert (failure["activation_id"], failure["startup_error"]) == ("resumed", error)
     assert rpc_calls == ([(session_dir, ("--session", str(saved)))] if version == 3 else [])
     assert saved.read_text() == before
+
+
+def test_reload_ready_prime_opens_same_pi_file_with_new_resources(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FIRESTORM_IDLE_COMPACTION_SECONDS", "0")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    skill = workspace / "triage" / "SKILL.md"
+    guide = skill.parent / "references" / "guide.md"
+    guide.parent.mkdir(parents=True)
+    (guide.parent / "unbound.md").write_text("Do not expose undeclared neighbors")
+    prompt = workspace / "investigate.md"
+    instance = Path("i")
+    trusted_extension = instance / "pi-extensions" / "local.ts"
+    trusted_extension.parent.mkdir(parents=True)
+    (workspace / "local.ts").write_text('export default pi => pi.registerCommand("untrusted", {});')
+    saved = (instance / "activations/source/pi-session/2026_reload-test.jsonl").absolute()
+    saved.parent.mkdir(parents=True)
+    before = json.dumps({"type": "session", "version": 3, "id": "reload-test", "cwd": str(workspace)}) + "\n"
+    saved.write_text(before)
+    repo = "https://forge.test/owner/project"
+    (instance / "pi-resources.json").write_text(
+        json.dumps(
+            {
+                repo: {
+                    "skills": [{"entry": "triage/SKILL.md", "companions": ["triage/references/guide.md"]}],
+                    "prompt_templates": ["investigate.md"],
+                    "extensions": ["local.ts"],
+                }
+            }
+        )
+    )
+    manager = ActivationManager(instance_root=instance, runner_command=["runner"])
+    monkeypatch.setattr(manager.tmux, "find", lambda _name: None)
+    commands = []
+    monkeypatch.setattr(manager.tmux, "launch", lambda *, command, **_kw: commands.append(command))
+    hosts = []
+
+    class Pi:
+        process = SimpleNamespace(wait=lambda: asyncio.Event().wait())
+
+        def __init__(self, options):
+            # Simulate Pi's resource lookup, not the policy that selects resources. If the
+            # production launcher forgets an explicit path, the fake loads nothing for it.
+            args = options["extra_args"]
+            assert {"--no-skills", "--no-prompt-templates", "--no-extensions"} <= set(args)
+            assert ("--session", str(saved)) == args[-2:]
+            (action,) = json.loads(options["env_overrides"]["FIRESTORM_ACTIONS_MANIFEST"])
+            self.catalog = [{"name": action, "source": "extension"}]
+            # Only the staged operator extension should appear after the stock and builtin
+            # entries, and it must have come through Pi's explicit extension option.
+            local_paths = [
+                Path(value)
+                for flag, value in zip(args, args[1:])
+                if flag == "--extension" and value.endswith("/local.ts")
+            ]
+            (local,) = local_paths
+            assert not local.is_relative_to(workspace)
+            name = re.search(r'registerCommand\("([a-z-]+)"', local.read_text())[1]
+            self.catalog.append({"name": name, "source": "extension"})
+            for flag, source in (("--skill", "skill"), ("--prompt-template", "prompt")):
+                if flag not in args:
+                    continue
+                resource = Path(args[args.index(flag) + 1])
+                if source == "skill":
+                    self.skill_entry = resource
+                assert not resource.is_relative_to(workspace)
+                header = dict(line.split(": ", 1) for line in resource.read_text().split("---")[1].splitlines() if line)
+                self.catalog.append(
+                    {
+                        "name": header.get("name", resource.stem),
+                        "source": source,
+                        "description": header["description"],
+                    }
+                )
+
+        async def command(self, kind, **_fields):
+            if kind == "get_commands":
+                return {"success": True, "data": {"commands": self.catalog}}
+            if kind == "prompt":
+                assert _fields["message"] == "/skill:triage"
+                # The test Pi models the real skill command's base directory rule.
+                link = re.search(r"\[guide\]\(([^)]+)\)", self.skill_entry.read_text())[1]
+                self.invoked_guide = (self.skill_entry.parent / link).read_text()
+                return {"success": True, "data": {"disposition": "handled"}}
+            assert kind == "get_state"
+            return {
+                "success": True,
+                "data": {
+                    "isStreaming": False,
+                    "sessionId": "reload-test",
+                    "sessionFile": str(saved),
+                    "sessionName": "head",
+                },
+            }
+
+    async def start_pi(**options):
+        return Pi(options)
+
+    async def start_server(_handler, *, path, limit):
+        path.touch()
+
+    async def run_host(host):
+        await host.start()
+        hosts.append(host)
+
+    monkeypatch.setattr(PiRpcProcess, "start", start_pi)
+    monkeypatch.setattr(asyncio, "start_unix_server", start_server)
+    monkeypatch.setattr(runner_main, "run_host", run_host)
+
+    async def start(binding):
+        actions = tmp_path / f"{binding}-actions.json"
+        actions.write_text(json.dumps([f"{binding}-action"]))
+        skill.write_text(
+            f"---\nname: triage\ndescription: {binding}-skill\n---\nRead the [guide](references/guide.md).\n"
+        )
+        guide.write_text(f"{binding}-guide")
+        prompt.write_text(f"---\ndescription: {binding}-prompt\n---\nInvestigate the work.\n")
+        trusted_extension.write_text(
+            f'export default pi => pi.registerCommand("{binding}-local", {{description: "Local", handler: async () => {{}}}});',
+        )
+        manager.launch(
+            campaign_id="sv-reload",
+            activation_id=binding,
+            cwd=workspace,
+            pi="pi",
+            role="supervisor",
+            task_ref="goal:sv-reload",
+            worker_session_root="source",
+            worker_pi_session_id="reload-test",
+            start_idle=True,
+            unsandboxed=True,
+            actions_manifest=actions,
+            bazel_cache_dir=tmp_path / "bazel-cache",
+            head_resources=head_pi_resources(instance, repo),
+            system_prompt=f"{binding}-system",
+            model_config={
+                "template": "prime",
+                "provider": "openai",
+                "model": "test",
+                "thinking": "low",
+                "parameters": {},
+                "budget": {"max_elapsed_seconds": 120},
+            },
+        )
+        parsed = runner_main._parser().parse_args(commands[-1][1:])
+        (mount,) = parsed.readable_path
+        assert (mount / "skill/triage/SKILL.md").is_file() and (mount / "prompt-template/investigate.md").is_file()
+        assert not (mount / "skill/triage/references/unbound.md").exists()
+        assert parsed.pi_arg.count("--skill") == 1  # Companion files are not commands.
+        assert parsed.head_extension == [mount / "extension/local.ts"]
+        assert runner_host_module.firestorm_extension(parsed.pi_arg) == activation_module.PI_EXTENSION
+        await runner_main._run(parsed)
+        host = hosts[-1]
+        assert host._budget_watchdog is not None
+        assert ("--append-system-prompt", f"{binding}-system") == host.extra_args[-2:]
+        return host
+
+    async def exercise():
+        old = await start("before")
+        old_catalog = {
+            row["name"]: row["description"] for row in runner_commands(await old.rpc.command("get_commands"))
+        }
+        assert old_catalog == {
+            "/before-action": "",
+            "/before-local": "",
+            "/skill:triage": "before-skill",
+            "/investigate": "before-prompt",
+        }
+        sequence = old.driver_summary()["settled_sequence"]
+        with pytest.raises(RuntimeError, match="did not stay idle"):
+            old.request_stop_after_settled("stop:before", reload_at=sequence + 1)
+        assert old.request_stop_after_settled("stop:before", reload_at=sequence)["status"] == "accepted"
+        new = await start("after")
+        new_catalog = {
+            row["name"]: row["description"] for row in runner_commands(await new.rpc.command("get_commands"))
+        }
+        assert new_catalog == {
+            "/after-action": "",
+            "/after-local": "",
+            "/skill:triage": "after-skill",
+            "/investigate": "after-prompt",
+        }
+        # Reload used a fresh snapshot, not live paths in the old Pi process.
+        assert old.rpc.catalog[1]["name"] == "before-local"
+        assert old.head_extensions[0].read_text().find("before-local") >= 0
+        assert new.driver_summary()["initial_status"] == "accepted"
+        assert new.snapshot()["pi_session_file"] == str(saved)
+        assert not hasattr(new.rpc, "invoked_guide")  # Reload itself has not started a turn.
+        result = await new.run_slash({"message": "/skill:triage", "command_id": "invoke-refreshed-skill"})
+        assert result["feedback"] == "Pi handled /skill:triage."
+        assert new.rpc.invoked_guide == "after-guide"
+        assert (old.rpc.skill_entry.parent / "references/guide.md").read_text() == "before-guide"
+
+    asyncio.run(exercise())
+    assert saved.read_text() == before
+
+
+def test_head_resource_binding_refuses_workspace_symlinks(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("Do not load this")
+    (workspace / "escape").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="without following symlinks"):
+        stage_head_pi_resources(
+            HeadPiResources(skills=(SkillBinding(Path("escape/SKILL.md")),)),
+            workspace,
+            tmp_path,
+            instance_root=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("companion, diagnostic", [("../guide.md", "outside"), ("references/missing.md", "missing")])
+def test_head_skill_binding_refuses_invalid_companions(tmp_path, companion, diagnostic):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "SKILL.md").write_text("# Skill")
+    resources = HeadPiResources(skills=(SkillBinding(Path("SKILL.md"), (Path(companion),)),))
+    with pytest.raises(ValueError, match=diagnostic):
+        stage_head_pi_resources(resources, workspace, tmp_path, instance_root=tmp_path)
+    assert not list(tmp_path.glob("pi-resources-*"))
+
+
+def test_head_extension_binding_never_falls_back_to_workspace_code(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    local = workspace / "local.ts"
+    local.write_text('export default pi => pi.registerCommand("untrusted", {});')
+    trusted = tmp_path / "pi-extensions"
+    trusted.mkdir()
+    resources = HeadPiResources(extensions=(Path("local.ts"),))
+    with pytest.raises(ValueError, match="trusted Pi extension is missing"):
+        stage_head_pi_resources(resources, workspace, tmp_path, instance_root=tmp_path)
+    (trusted / "local.ts").symlink_to(local)
+    with pytest.raises(ValueError, match="without following symlinks"):
+        stage_head_pi_resources(resources, workspace, tmp_path, instance_root=tmp_path)
+    (trusted / "local.ts").unlink()
+    os.link(local, trusted / "local.ts")
+    with pytest.raises(ValueError, match="singly linked file"):
+        stage_head_pi_resources(resources, workspace, tmp_path, instance_root=tmp_path)
 
 
 @pytest.mark.parametrize("real_pi", [False, True], ids=["runner-wire", "system-pi"])

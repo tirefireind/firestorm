@@ -15,12 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, Sequence, TypedDict
 
-from firestorm.plugins.agent import PROFILES, RUNNER_DEFAULT_SESSION_CLASS, profile_for
+from firestorm.plugins.agent import PROFILES, RUNNER_DEFAULT_SESSION_CLASS, goal_session_routing, profile_for
 from firestorm.runtime.boot_identity import birth_marker_pid_absent, current_boot_id, read_birth_marker
 from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.handoff import PhaseHandoff, validate_handoff_tools
 from firestorm.runtime.journal import LIFECYCLE_LOG, last_complete_line, runner_journal_path
 from firestorm.runtime.paths import CANONICAL_WORKSPACE, driver_directory, valid_pi_session_id, worker_pi_transcript
+from firestorm.runtime.pi_resources import HeadPiResources, stage_head_pi_resources
 from firestorm.runtime.pi_session_fork import fork_pi_session
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
 from firestorm.runtime.suspension import resume_activation, suspend_activation
@@ -331,6 +332,7 @@ class ActivationManager:
         test_base: str | None = None,
         test_target: str | None = None,
         skill_paths: Sequence[Path] = (),
+        head_resources: HeadPiResources | None = None,
         system_prompt: str | None = None,
         text_only: bool = False,
         compact_at_tokens: int | None = None,
@@ -345,6 +347,13 @@ class ActivationManager:
             or any((readable_paths, forge_file, ledger_home, ci_diagnostics, actions_manifest, skill_paths))
         ):
             raise ValueError("a text-only activation cannot take tools, credentials, or extra paths")
+        if head_resources is not None and (
+            text_only
+            or canonical_workspace
+            or task_ref != f"goal:{campaign_id}"
+            or not goal_session_routing(role).receiver
+        ):
+            raise ValueError("Explicit head Pi resources require a non-text-only resident goal session")
         if review_report_contract is not None and (text_only or "firestorm_submit_review" not in profile.tools):
             raise ValueError("a review report contract requires a review tool")
         if profile.scope == "room" and readable_paths:
@@ -361,6 +370,14 @@ class ActivationManager:
             raise ValueError("an appended system prompt is for a critic, supervisor, or interactive room")
         if canonical_workspace and (profile.filesystem != "source_read_only" or unsandboxed or text_only):
             raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
+        if (
+            start_idle
+            and profile.lifecycle != "conversation"
+            and not (
+                profile.allows("stable_head") and task_ref.startswith("goal:") and worker_pi_session_id is not None
+            )
+        ):
+            raise ValueError("only conversations and continuing goal heads can start idle")
         new_fork = fork_from_session is not None or prepared_fork_id is not None
         if phase_handoff is not None:
             phase_handoff.validate_launch(
@@ -574,6 +591,16 @@ class ActivationManager:
             if not profile.allows("explicit_skills") or skill_path.is_absolute() or not local_skill.is_relative_to(cwd.resolve()):
                 raise ValueError("an explicit mender skill must be inside its checkout")
             command.extend(["--pi-arg=--skill", f"--pi-arg={local_skill}"])
+        if head_resources is not None:
+            mount, resource_args = stage_head_pi_resources(
+                head_resources,
+                cwd,
+                runner_root,
+                instance_root=self.instance_root,
+            )
+            command.extend(resource_args)
+            if mount is not None:
+                readable_paths = (*readable_paths, mount)
         if resume_runner:
             command.append("--resume-runner")
         if start_idle:

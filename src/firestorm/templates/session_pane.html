@@ -27,7 +27,8 @@
 {% if not archived %}
 <div id="session-runtime">
 {% if session_pane.messageable %}
-{% if session_pane.parked %}<p class="muted">Pi is hibernated. Send a message to resume the conversation.</p>{% endif %}
+<p class="muted" id="session-reload-status" role="status" hidden></p>
+{% if session_pane.parked and not session_pane.reload %}<p class="muted">Pi is hibernated. Send a message to resume the conversation.</p>{% endif %}
 <form id="composer" class="chat-input composer-box drop-zone">
   <div id="attachment-tray" class="attachment-tray" aria-live="polite" hidden></div>
   <div class="slash-composer">
@@ -70,6 +71,14 @@ const liveTools=new Map(),toolArgs=new Map();
 let archived={{ archived|tojson }};
 let displayedActivity={{ session_pane.activity|tojson }};
 const liveState=pane.querySelector('#live-state');
+const reloadStatus=pane.querySelector('#session-reload-status');
+function showReload(reload){
+ if(!reloadStatus)return;
+ const text=reload?.error?`${reload.pending?'Reload waiting':'Reload refused'}: ${reload.error}`:reload?.pending?'Reloading tools and resources…':'';
+ if(reloadStatus.textContent!==text)reloadStatus.textContent=text;
+ reloadStatus.hidden=!text;
+}
+showReload({{ session_pane.reload|tojson }});
 // iOS pans the whole page up to put the keyboard under a text box, and can leave it panned once the
 // keyboard goes: the bar off the top, a keyboard-sized gap under the composer. A page with a chat in
 // it is screen-sized and only its log scrolls, so a page scroll with no text box focused is that pan.
@@ -1156,6 +1165,14 @@ return {
  },
  updateActivity(activity) {
   if (activity) { displayedActivity = activity; renderLiveState(); }
+ },
+ followReload(reload, follow) {
+  showReload(reload);
+  const query=new URLSearchParams(location.search);
+  if(reload?.url&&follow&&!query.has('event')&&!query.has('question')){
+   location.replace(reload.url);return true;
+  }
+  return Boolean(reload?.pending);
  },
 };
 })();

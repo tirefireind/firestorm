@@ -46,7 +46,35 @@ Use `/help` inside a running session to inspect the commands, skills, and templa
 - `/goal <new goal>` (prime) — restates the storm goal and starts a fresh head.
 - `/subgoal` (prime) — lists, adds, removes, or clears numbered subgoals without restarting the head.
 - `/model [provider/model [effort]]` — inspects or switches an idle session's model and thinking effort. Verified selections persist as the launch override for that conversation or prime head (never mutating a storm's head from an individual worker).
+- `/reload` — refreshes an idle conversation or prime head using the currently installed Firestorm release and the resources normally loaded for that session (tools, extensions, skills, prompts, and action manifests). It restarts the runner, not the conversation: the same Pi transcript, checkout (including uncommitted work), model, thinking effort, and compaction threshold carry over. No new model turn is started. Wait for the current turn or compaction to finish, and resume a paused storm before reloading. The console follows the replacement once it is ready.
 - `/compact` — asks idle Pi to compact context without starting a chat turn. Firestorm deliberately omits `/clear` (`new_session`) because changing Pi's session ID breaks resume tracking; start a new conversation instead.
+
+### Explicit Pi extensions, skills, and prompt templates
+
+Firestorm does not discover Pi extensions, skills, or prompt templates from a head's worktree. The instance operator can attach specific resources using `pi-resources.json` in the **Firestorm instance root**, outside all worktrees. Keys are the full Forgejo repository URLs:
+
+```json
+{
+  "https://git.example.com/owner/project": {
+    "skills": [
+      {
+        "entry": ".pi/skills/triage/SKILL.md",
+        "companions": [".pi/skills/triage/references/guide.md"]
+      }
+    ],
+    "prompt_templates": [".pi/prompts/investigate.md"],
+    "extensions": ["local-triage.ts"]
+  }
+}
+```
+
+The same binding applies to normal starts and `/reload` for that repository's tool-enabled conversation and prime heads:
+
+- `skills` selects `SKILL.md` entrypoints from the head's current checkout, including local edits. Use a string for a self-contained skill or an object with `entry` and `companions` for a skill with supporting files. All listed paths are checkout-relative. Firestorm preserves their layout, so Pi resolves `references/guide.md` from the staged skill directory. Companion files are data, not additional skill or extension entrypoints; a missing companion for a present skill is a launch error.
+- `prompt_templates` selects individual Markdown templates from the same checkout. Missing skill entrypoints and missing prompt templates stay unloaded on branches that do not have them.
+- `extensions` selects individual `.ts`, `.js`, or `.mjs` entrypoints from the operator-controlled `pi-extensions/` directory **in the Firestorm instance root**, never from the checkout. Keep this directory outside agent-writable mounts. An extension executes with the authority of that Pi process; only bind trusted files. Use a self-contained entrypoint or bundle its local dependencies into one file. A missing selected extension is a launch error, not a fallback to workspace discovery.
+
+Firestorm refuses symlinks, hardlinks, directories, and paths outside the applicable source root. Each launch snapshots only the selected files (at most 64 KiB each) and exposes them read-only to sandboxed Pi. To refresh an operator extension, update its file under `pi-extensions/` and run `/reload`; no Firestorm deploy is needed. `/help` on the replacement shows commands from the newly loaded resources.
 
 ## Experimental rooms
 
