@@ -340,7 +340,7 @@ def test_prime_invocation_tunes_its_own_allocation_and_attached_minion(rig: Rig)
         template="prime",
         overrides=rig.store.tunable_overrides(job),
     )
-    assert bound["roles"]["supervisor"]["persona"]["provider"] == "other"
+    assert bound["roles"]["supervisor"].provider == "other"
     config = commands.job_settings(rig.store, job, instance_root=rig.instance)
     assert config.slots == 7 and config.allocation.tokens == 6
     assert rig.resolve().target["attr"]["slots"] == 3

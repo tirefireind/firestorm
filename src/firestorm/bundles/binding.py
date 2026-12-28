@@ -7,7 +7,7 @@ import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, cast
 
 from firestorm.bundles import params
 from firestorm.bundles.execution import PinnedRules
@@ -398,35 +398,81 @@ def resolve(
     return None
 
 
-def actor_settings(actor: dict[str, Any], layers: dict[str, str]) -> dict[str, Any]:
-    """An actor bundle in the shape a role's persona has: its model, prompt and limits."""
+class MailboxDeclaration(TypedDict, total=False):
+    name: str
+    accepts: list[str] | None
+    send_to: list[str] | None
+    max_queue_depth: int
+    max_outbound_parked: int
+
+
+@dataclass(frozen=True)
+class ActorLaunchSettings:
+    """Launch values resolved from one applied actor and its pinned layers, not session grants."""
+
+    provider: str
+    model: str
+    thinking: str
+    parameters: dict[str, int | float]
+    tier: str | None
+    max_elapsed_seconds: int | float | None
+    template_path: str
+    template_source: str | None
+    tool_timeouts: dict[str, int | float]
+    secret_env: dict[str, str]
+    mailbox: MailboxDeclaration
+    inputs: tuple[str, ...]
+    skills: tuple[Path, ...]
+
+    def runner_options(self, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Keep the runner and activation packet keys, including the standing-job default overlay."""
+        defaults = defaults or {}
+        return {
+            **defaults,
+            "provider": self.provider,
+            "model": self.model,
+            "thinking": self.thinking,
+            "parameters": self.parameters,
+            "template": self.template_path,
+            "budget": {"max_elapsed_seconds": self.max_elapsed_seconds} if self.max_elapsed_seconds else {},
+            **({"tier": self.tier} if self.tier else {}),
+            **({"secret_env": self.secret_env} if self.secret_env else {}),
+            "tool_timeouts": self.tool_timeouts or defaults.get("tool_timeouts", {}),
+        }
+
+
+def actor_launch_settings(
+    actor: dict[str, Any], layers: dict[str, str], *, inputs: tuple[str, ...] = (), skills: tuple[Path, ...] = ()
+) -> ActorLaunchSettings:
+    """Decode launch settings from the saved actor bundle without changing its representation."""
     model, budget = actor["model"], actor.get("budget") or {}
-    elapsed = (budget.get("elapsed") or {}).get("seconds")
     template = actor["template"]
-    persona = {
-        "provider": model["provider"],
-        "model": model["model"],
-        "thinking": model.get("thinking") or "off",
-        "parameters": dict(model.get("parameters") or {}),
-        "template": template["path"],
-        "budget": {"max_elapsed_seconds": elapsed} if elapsed else {},
-        **({"tier": model["tier"]} if model.get("tier") else {}),
-        **({"secret_env": actor["env"]} if actor.get("env") else {}),
-    }
-    return {
-        "mailbox": {
-            key: actor[key]
-            for key in ("name", "accepts", "send_to", "max_queue_depth", "max_outbound_parked")
-            if key in actor
-        },
-        "persona": persona,
-        "template_source": layers.get(template.get("digest") or ""),
-        "tool_timeouts": {
+    return ActorLaunchSettings(
+        provider=model["provider"],
+        model=model["model"],
+        thinking=model.get("thinking") or "off",
+        parameters=dict(model.get("parameters") or {}),
+        tier=model.get("tier"),
+        max_elapsed_seconds=(budget.get("elapsed") or {}).get("seconds"),
+        template_path=template["path"],
+        template_source=layers.get(template.get("digest") or ""),
+        tool_timeouts={
             tool: (value["seconds"] if isinstance(value, dict) else int(value))
             for tool, value in (actor.get("timeouts") or {}).items()
             if (isinstance(value, dict) and "seconds" in value) or isinstance(value, (int, float))
         },
-    }
+        secret_env=dict(actor.get("env") or {}),
+        mailbox=cast(
+            MailboxDeclaration,
+            {
+                key: actor[key]
+                for key in ("name", "accepts", "send_to", "max_queue_depth", "max_outbound_parked")
+                if key in actor
+            },
+        ),
+        inputs=inputs,
+        skills=skills,
+    )
 
 
 def _explicit_skills(actor: dict[str, Any], attributes: dict[str, Any]) -> tuple[Path, ...]:
@@ -460,6 +506,20 @@ def review_implementation_ref(target: dict[str, Any], *, pinned: bool) -> str | 
     return target["attr"].get("workflow") or (target.get("implementation") if pinned or not adapter(target) else None)
 
 
+class JobBinding(TypedDict):
+    manifest_id: str
+    resolved: Resolved
+    target: dict[str, Any]
+    bundle: Bundle
+    targets: dict[str, dict[str, Any]]
+    efficacy_decisions: dict[str, Any]
+    workflow: str | dict[str, Any] | None
+    roles: dict[str, ActorLaunchSettings]
+    resolver_skills: tuple[Path, ...]
+    readable: list[str]
+    identity: dict[str, Any] | None
+
+
 def job_binding(
     instance: Path,
     job_id: str,
@@ -475,7 +535,7 @@ def job_binding(
     invoke: bool = False,
     resolved: Resolved | None = None,
     overrides: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
+) -> JobBinding | None:
     """What the job binds from its applied target: each of `roles` it declares an actor for, and the paths
     its mounts make readable. None when no applied bundle declares the job."""
     found = resolved or resolve(
@@ -492,7 +552,7 @@ def job_binding(
     )
     if found is None:
         return None
-    bound: dict[str, dict[str, Any]] = {}
+    bound: dict[str, ActorLaunchSettings] = {}
     bindings = actor_paths(found.target)
     for role, where in bindings.items():
         if role not in roles:
@@ -504,11 +564,12 @@ def job_binding(
         actor = holder["attr"].get(where[-1]) if holder else None
         # Omitted optional actors stay unbound, even when the declaration has a path.
         if isinstance(actor, dict) and actor.get("kind") == "actor_bundle":
-            bound[role] = {
-                **actor_settings(actor, found.bundle.layers),
-                "inputs": tuple(holder["inputs"][where[-1]]),
-                "skills": _explicit_skills(actor, holder["attr"]),
-            }
+            bound[role] = actor_launch_settings(
+                actor,
+                found.bundle.layers,
+                inputs=tuple(holder["inputs"][where[-1]]),
+                skills=_explicit_skills(actor, holder["attr"]),
+            )
     attributes = found.target["attr"]
     mounts = list(attributes.get("mounts") or [])
     identity = None

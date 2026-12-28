@@ -25,7 +25,7 @@ from firestorm import scoreboard
 from firestorm.bundles import editing, prompt_fragments, stormfile
 from firestorm.bundles.actions import for_job
 from firestorm.bundles.binding import (
-    actor_settings,
+    actor_launch_settings,
     applied_job_settings,
     resolve,
     standing_job_settings,
@@ -40,6 +40,7 @@ from firestorm.bundles.personas import default_actor_profile
 from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
+from firestorm.mailbox_policy import resolve_policy
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate
 from firestorm.plugins.git import CheckoutError, GitRebase
 from firestorm.plugins.midden import Span
@@ -83,16 +84,103 @@ storm.apply([storm.flowset(name = "reviews", flows = [review], triggers = [trigg
     if options == "prewalk = False":
         assert prewalk is None
         return
-    settings = actor_settings(prewalk, bundle.layers)
+    settings = actor_launch_settings(prewalk, bundle.layers)
     if options == "":
         assert prewalk["name"] == "prewalk"
-        assert settings["template_source"].startswith("PREWALK RECONNAISSANCE ONLY")
-        assert settings["persona"]["model"] == "gpt-6.2-sol"
-        assert settings["persona"]["budget"]["max_elapsed_seconds"] == 480
+        assert settings.template_source.startswith("PREWALK RECONNAISSANCE ONLY")
+        assert settings.model == "gpt-6.2-sol"
+        assert settings.max_elapsed_seconds == 480
     else:
         assert prewalk["name"] == "orient"
-        assert settings["template_source"] == (tmp_path / "custom.md.j2").read_text()
-        assert settings["persona"]["model"] == "gpt-6-luna"
+        assert settings.template_source == (tmp_path / "custom.md.j2").read_text()
+        assert settings.model == "gpt-6-luna"
+
+
+def test_actor_launch_settings_preserve_runner_and_mailbox_values() -> None:
+    actor = {
+        "name": "example",
+        "model": {
+            "provider": "openai",
+            "model": "model",
+            "thinking": "high",
+            "tier": "fast",
+            "parameters": {"temperature": 0.5},
+        },
+        "template": {"path": "prompt.j2", "digest": "pin"},
+        "budget": {"elapsed": {"seconds": 42}},
+        "timeouts": {"default": {"seconds": 9}, "bash": 3.9, "ignored": {}},
+        "env": {"TOKEN": "<SECRET:env:TOKEN>"},
+        "accepts": [],
+        "send_to": ["other"],
+        "max_queue_depth": 4,
+        "max_outbound_parked": 2,
+    }
+    settings = actor_launch_settings(actor, {"pin": "pinned prompt"}, inputs=("pr",), skills=(Path("skill"),))
+    assert settings.template_source == "pinned prompt"
+    assert settings.inputs == ("pr",) and settings.skills == (Path("skill"),)
+    assert settings.mailbox == {
+        "name": "example",
+        "accepts": [],
+        "send_to": ["other"],
+        "max_queue_depth": 4,
+        "max_outbound_parked": 2,
+    }
+    assert settings.runner_options({"extra": 1, "tool_timeouts": {"default": 99}}) == {
+        "extra": 1,
+        "provider": "openai",
+        "model": "model",
+        "thinking": "high",
+        "tier": "fast",
+        "parameters": {"temperature": 0.5},
+        "template": "prompt.j2",
+        "budget": {"max_elapsed_seconds": 42},
+        "secret_env": {"TOKEN": "<SECRET:env:TOKEN>"},
+        "tool_timeouts": {"default": 9, "bash": 3},
+    }
+    minimal = actor_launch_settings({"model": {"provider": "p", "model": "m"}, "template": {"path": "x"}}, {})
+    assert minimal.template_source is None
+    assert minimal.runner_options({"tier": "legacy", "secret_env": {"S": "ref"}, "tool_timeouts": {"bash": 7}}) == {
+        "provider": "p",
+        "model": "m",
+        "thinking": "off",
+        "parameters": {},
+        "template": "x",
+        "budget": {},
+        "tier": "legacy",
+        "secret_env": {"S": "ref"},
+        "tool_timeouts": {"bash": 7},
+    }
+    assert minimal.runner_options()["tool_timeouts"] == {}
+
+
+def test_applied_mailbox_policy_matches_standing_launch(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    rig.start()
+    apply(tmp_path, tmp_path)
+    stormfile = tmp_path / "stormfile" / "Stormfile"
+    text = stormfile.read_text().replace(
+        '    name = "prime",\n    role = "prime",',
+        '    name = "prime",\n    accepts = [],\n    send_to = [],\n'
+        '    max_queue_depth = 3,\n    max_outbound_parked = 2,\n    role = "prime",',
+    )
+    stormfile.write_text(text)
+    install(build_stormfile(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    result = rig.tick(10)
+    assert not result.get("fault"), result
+    declaration = resolve_policy(rig.web, tmp_path, "sv-netauth")
+    assert declaration == {
+        "primary_role": "supervisor",
+        "name": "prime",
+        "accepts": [],
+        "send_to": [],
+        "max_queue_depth": 3,
+        "max_outbound_parked": 2,
+    }
+    policy = rig.dispatch.watches.mailbox.policy("sv-netauth")
+    assert policy["name"] == declaration["name"] and policy["primary_role"] == declaration["primary_role"]
+    assert json.loads(policy["accepts"]) == declaration["accepts"]
+    assert json.loads(policy["send_to"]) == declaration["send_to"]
+    assert policy["max_queue_depth"] == 3 and policy["max_outbound_parked"] == 2
 
 
 def test_saved_review_targets_keep_consumer_specific_match_rules(tmp_path: Path) -> None:

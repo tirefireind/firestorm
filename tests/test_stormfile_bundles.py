@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from firestorm.bundles import stormfile
-from firestorm.bundles.binding import actor_settings, applied_chart, standing_targets
+from firestorm.bundles.binding import actor_launch_settings, applied_chart, standing_targets
 from firestorm.bundles.cli import main
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.history import HistoricalRules
@@ -460,7 +460,7 @@ def test_pi_accepts_packaged_actor_request_parameters(tmp_path: Path) -> None:
     contact_light = build_stormfile(STORMFILE)
     panel = build_stormfile(_project(tmp_path, PANEL_ONLY))
     profiles = [
-        (f"{flow['name']}/{actor['name']}", actor_settings(actor, bundle.layers)["persona"]["parameters"])
+        (f"{flow['name']}/{actor['name']}", actor_launch_settings(actor, bundle.layers).parameters)
         for bundle in (contact_light, panel)
         for flow in _flows(bundle).values()
         for _, actor in actor_contracts(flow["attr"])

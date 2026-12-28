@@ -502,16 +502,12 @@ class WatchService:
             raise ValueError(f"applied prime template {config.template} is unavailable")
         pinned_sources = set()
         if found is not None:
-            for role, bound in found["roles"].items():
-                if bound["template_source"]:
-                    sources[role] = bound["template_source"]
-                    inputs[role] = bound["inputs"]
+            for role, settings in found["roles"].items():
+                if settings.template_source:
+                    sources[role] = settings.template_source
+                    inputs[role] = settings.inputs
                     pinned_sources.add(role)
-                actors[role] = {
-                    **actors.get(role, {}),
-                    **bound["persona"],
-                    "tool_timeouts": bound["tool_timeouts"] or actors.get(role, {}).get("tool_timeouts", {}),
-                }
+                actors[role] = settings.runner_options(actors.get(role))
             if found["readable"]:
                 config = replace(
                     config,
@@ -586,7 +582,7 @@ class WatchService:
                 review_verdicts = rules.policy(select)
             rebase_conflict_phase = conflict_phase(found["target"], found["targets"])
         skills = (
-            {**{role: bound["skills"] for role, bound in found["roles"].items()}, "resolver": found["resolver_skills"]}
+            {**{role: settings.skills for role, settings in found["roles"].items()}, "resolver": found["resolver_skills"]}
             if found
             else {}
         )
@@ -650,8 +646,8 @@ class WatchService:
             ),
         )
         role = INTERACTIVE_IMPLEMENTER if config.interactive else (config.role or HEAD)
-        declaration = (found or {}).get("roles", {}).get(role, {}).get("mailbox", {})
-        self.store.mailbox.configure(config.id, {**declaration, "primary_role": role})
+        settings = found["roles"].get(role) if found else None
+        self.store.mailbox.configure(config.id, {**(settings.mailbox if settings else {}), "primary_role": role})
         reviewing = isinstance(self.work, Reviewing)
         if reviewing:
             self._review_offers_invalidated |= self.backlog

@@ -151,7 +151,7 @@ def test_rebase_git_boundary_and_catch_up_refusal(invocation):
     rebase = found.targets[rebase_name]["attr"]
     assert rebase["repo"] == found.target["attr"]["repo"]
     assert rebase["identity"] == bound["identity"]
-    assert {"head_sha", "base_sha", "conflicts"} <= set(bound["roles"]["resolver"]["inputs"])
+    assert {"head_sha", "base_sha", "conflicts"} <= set(bound["roles"]["resolver"].inputs)
     assert config.rebase.automatic and config.rebase.resolve_seconds == 45 * 60
 
     pull = PullRequest(

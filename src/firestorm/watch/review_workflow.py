@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import jinja2
 
-from firestorm.bundles.binding import actor_settings, apply_param_values, review_implementation_ref
+from firestorm.bundles.binding import actor_launch_settings, apply_param_values, review_implementation_ref
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import REVIEW_ROSTER_ATTR, Bundle, BundleError, read_pin
 from firestorm.bundles.prompt_fragments import packaged_fragments
@@ -975,8 +975,8 @@ class ReviewWorkflow:
         event: dict[str, Any],
         settled: dict[str, Any],
     ) -> Request:
-        settings = actor_settings(request["actor"], binding.bundle.layers)
-        template = settings["template_source"]
+        settings = actor_launch_settings(request["actor"], binding.bundle.layers)
+        template = settings.template_source
         if template is None:
             raise RuleError(f"pull future {key} needs a bundled prompt")
         acceptance = request["actor"]["name"] == ACCEPTANCE_ACTOR
@@ -1023,7 +1023,7 @@ class ReviewWorkflow:
             pinned_directions="" if acceptance or prewalk else event.get("director_context", ""),
             pinned_context=context,
             inputs=inputs,
-            actor=settings["persona"] | {"tool_timeouts": settings["tool_timeouts"], "manifest_id": run.manifest_id},
+            actor={**settings.runner_options(), "manifest_id": run.manifest_id},
         )
 
     def _session_fork(self, parent_id: str, opening: str) -> SessionFork | None:

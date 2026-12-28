@@ -254,7 +254,7 @@ def test_mid_flow_actor_mutation_reaches_job_binding_on_next_tick(instance: Path
     )
     assert active_manifest(instance) != before_ptr
     bound = job_binding(instance, "cl-review", ("critic",))
-    p = bound["roles"]["critic"]["persona"]
+    p = bound["roles"]["critic"].runner_options()
     assert (bound["manifest_id"], p["provider"], p["model"], p["tier"], p["thinking"], p["budget"]) == (
         revised.manifest_id,
         "openrouter",
@@ -263,8 +263,8 @@ def test_mid_flow_actor_mutation_reaches_job_binding_on_next_tick(instance: Path
         "medium",
         {"max_elapsed_seconds": 1800},
     )
-    assert bound["roles"]["critic"]["tool_timeouts"] == {"default": 120, "bash": 300}
-    assert bound["roles"]["critic"]["template_source"].endswith("Tuned {{ pr }}.\n")
+    assert bound["roles"]["critic"].tool_timeouts == {"default": 120, "bash": 300}
+    assert bound["roles"]["critic"].template_source.endswith("Tuned {{ pr }}.\n")
 
 
 def critic_source(old) -> str:

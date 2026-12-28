@@ -48,5 +48,7 @@ def resolve_policy(store: Any, instance: Path, actor: str) -> dict[str, Any]:
     )
     if config.template and found is None:
         raise ValueError(f"applied prime template {config.template} is unavailable")
-    declaration.update((found or {}).get("roles", {}).get(role, {}).get("mailbox", {}))
+    settings = found["roles"].get(role) if found else None
+    if settings is not None:
+        declaration.update(settings.mailbox)
     return declaration
