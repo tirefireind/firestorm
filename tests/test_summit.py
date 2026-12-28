@@ -20,7 +20,7 @@ from starlette.testclient import TestClient
 from test_supervise import NOW, Rig, _park_chat, _saved_chat, pull, seed_review_job
 
 from firestorm import app as app_module
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, coordinator_actor_defaults
+from firestorm.bundles.personas import coordinator_actor_defaults
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.mailbox_host import MailboxHost
 from firestorm.mcp import build_control_server
@@ -338,7 +338,7 @@ def test_legacy_retirement_rechecks_after_dry_run(tmp_path: Path, race: str) -> 
         rig.web.register_activation(
             activation_id="replacement",
             job_id=job,
-            role=INTERACTIVE_IMPLEMENTER,
+            role="implementer",
             task_ref=f"goal:{job}",
             tasking="Audit another adapter.",
         )

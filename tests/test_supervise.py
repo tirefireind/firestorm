@@ -730,7 +730,9 @@ def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monk
         conversation = rig.web.conversation(job)
         assert (conversation["title"], conversation["mode"]) == ("Efficacy follow-up", mode)
         assert commands.job_settings(rig.web, job).apex is apex
+        expected_class = "implementer" if mode == "implementer" else "supervisor"
         assert rig.web.console_session(parked)["status"] == "hibernated"
+        assert rig.web.console_session(parked)["session_class"] == expected_class
         assert rig.web.pi_session_identity(parked) == "local_pi-123"
         activation_root = tmp_path / "activations" / parked
         [saved] = list((activation_root / "pi-session").glob("*.jsonl"))
@@ -784,6 +786,7 @@ def test_imported_pi_conversation_wakes_with_the_original_session(tmp_path, monk
         wake = rig.tick(1, service, sweep=False)
         assert launched, wake.get("admission_failed", wake)
         [(resumed, command)] = launched
+        assert rig.web.console_session(resumed)["session_class"] == expected_class
         assert Path(command[command.index("--session-dir") + 1]).resolve() == saved.parent
         assert command[command.index("--resume-pi-session-id") + 1] == "local_pi-123"
         assert "--start-idle" in command and resumed not in rig.runners.prompts

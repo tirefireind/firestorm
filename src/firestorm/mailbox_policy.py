@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from firestorm.bundles.binding import job_binding, standing_target_for_job
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
+from firestorm.plugins.agent import interactive_head_session_class
 from firestorm.watch import commands
 from firestorm.watch.config import SUPERVISE
 
@@ -16,7 +16,7 @@ def resolve_policy(store: Any, instance: Path, actor: str) -> dict[str, Any]:
     if job is None:
         raise ValueError(f"no actor {actor}")
     config = commands.job_settings(store, actor, instance_root=instance)
-    role = INTERACTIVE_IMPLEMENTER if config.interactive else (config.role or "supervisor")
+    role = interactive_head_session_class() if config.interactive else (config.role or "supervisor")
     declaration: dict[str, Any] = {"primary_role": role}
     # Detached conversations intentionally have no project storm/template authority.
     if store.conversation_for_job(actor):

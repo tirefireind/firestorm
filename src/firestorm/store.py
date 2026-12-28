@@ -25,7 +25,6 @@ from firestorm._watch_web_queries import Queries as WatchWebQueries
 from firestorm.activity import ACTIVITY_EVENTS, activity_for_event, display_activity, sidebar_activity
 from firestorm.bundles import params
 from firestorm.bundles.personas import (
-    INTERACTIVE_IMPLEMENTER,
     ActorRefs,
     ActorRevision,
     GraphRevision,
@@ -47,11 +46,13 @@ from firestorm.names import daemon_for
 from firestorm.pi_session_import import PiSessionImport
 from firestorm.plugins.agent import (
     DELEGATED_ANSWER_NAMESPACE,
+    INTERACTIVE_SESSION_POLICY,
     admitted_session_classes,
     conversation_policy,
     delegated_answer_attribution,
     delegated_answer_job,
     goal_session_routing,
+    interactive_head_session_class,
     session_allows,
 )
 from firestorm.plugins.forgejo import PullRequest
@@ -3812,7 +3813,7 @@ class Store:
     def _pr_repair_receiver(session: SessionRow | JobSessionsRow, job_id: str) -> bool:
         return (
             session.job_id == job_id
-            and session.session_class == INTERACTIVE_IMPLEMENTER
+            and INTERACTIVE_SESSION_POLICY.matches_repair_receiver(session.session_class)
             and session.task_ref == f"goal:{job_id}"
         )
 
@@ -5573,7 +5574,7 @@ class Store:
             if root_id:
                 self.envelopes.link(job_cause(conversation_id), root_id)
             if imported_session is not None:
-                session_class = INTERACTIVE_IMPLEMENTER if config.interactive else "supervisor"
+                session_class = interactive_head_session_class() if config.interactive else "supervisor"
                 self._record_imported_session(tx, conversation_id, title, session_class, *imported_session)
 
     def promote_conversation(

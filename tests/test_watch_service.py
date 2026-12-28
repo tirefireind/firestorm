@@ -2892,6 +2892,27 @@ def test_unavailable_publisher_frees_slot_for_another_watch(
     assert rig.web.q.repair_attempts(repo=repo, pr_number=80).attempts == 0
 
 
+@pytest.mark.parametrize("status", ["archived", "hibernated"])
+def test_repair_pickup_rechecks_receiver_liveness_before_reconciliation(tmp_path: Path, status: str) -> None:
+    pr = pull(59, head_ref="custom/ready")
+    rig = Rig(tmp_path, [pr])
+    owner, repo = "change-team", "https://forge/o/r"
+    session = register_chat(rig, owner)
+    rig.web.register_pr_ownership(repo, pr, owner)
+    [aid] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(aid, "request_changes", body="Blocking finding.")
+    rig.tick(20)
+    [item] = rig.web.pending_session_messages(session)
+    assert item.status == "queued"
+    assert rig.web.q.repair_at_pickup(message_key=item.idempotency_key).state == "active"
+
+    # Simulate a receiver leaving after enqueue: no sweep/reconciliation before pickup.
+    rig.web.set_session_status(session, status)
+    assert not rig.claim_repair(item.idempotency_key)
+    assert rig.web.q.session_message(idempotency_key=item.idempotency_key).status == "queued"
+    assert rig.web.q.repair_at_pickup(message_key=item.idempotency_key).state == "active"
+
+
 @pytest.mark.parametrize("close_chat", [False, True])
 def test_undelivered_repair_survives_replacing_the_receiver(tmp_path: Path, close_chat: bool) -> None:
     pr = pull(59, head_ref="custom/ready")

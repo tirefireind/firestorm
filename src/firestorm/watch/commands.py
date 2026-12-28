@@ -34,7 +34,7 @@ from firestorm.bundles.binding import (
     standing_job_settings,
     standing_target_for_job,
 )
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, coordinator_actor_defaults
+from firestorm.bundles.personas import coordinator_actor_defaults
 from firestorm.chat_models import validate_chat_model
 from firestorm.envelopes import command_cause
 from firestorm.pi_jsonl import fork_cutoff_digest, fork_message_fingerprint
@@ -46,6 +46,7 @@ from firestorm.plugins.agent import (
     CONVERSATION_COMMON_ACTIONS,
     DEFAULT_CONVERSATION_MODE,
     DEFAULT_STORM_MODE,
+    INTERACTIVE_SESSION_POLICY,
     conversation_modes,
     conversation_policy,
     coordinator_launch_defaults,
@@ -1629,7 +1630,11 @@ def _fork_execution(store: Any, job_id: str, *, at_seq: int | None, instance_roo
 
 def close_implementer(store: Any, job_id: str, session_id: str) -> None:
     session = store.console_session(session_id)
-    if not session or session["job_id"] != job_id or session["session_class"] != INTERACTIVE_IMPLEMENTER:
+    if (
+        not session
+        or session["job_id"] != job_id
+        or not INTERACTIVE_SESSION_POLICY.matches_close(session["session_class"])
+    ):
         raise ValueError("this storm has no such interactive conversation")
     if session["status"] == "archived":
         return

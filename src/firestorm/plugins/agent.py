@@ -150,7 +150,6 @@ class AssignmentPolicy:
 ASSIGNMENT_POLICY = AssignmentPolicy.load(_HOST["assignment"])
 
 
-
 def delegated_answer_principal(job_id: str) -> str:
     return f"{DELEGATED_ANSWER_NAMESPACE}:{job_id}"
 
@@ -168,6 +167,39 @@ def delegated_answer_attribution(principal: str) -> str | None:
 def admitted_session_classes(surface: str) -> tuple[str, ...]:
     """List installed classes accepted at this entry point, in policy order."""
     return tuple(name for name, profile in PROFILES.items() if surface in profile.admission)
+
+
+@dataclass(frozen=True)
+class InteractiveSessionPolicy:
+    head_class: str
+    close_class: str
+    repair_receiver_class: str
+    checkout_history_class: str
+
+    @classmethod
+    def load(cls, fields: Mapping[str, Any]) -> InteractiveSessionPolicy:
+        policy = cls(**fields)
+        if policy.head_class not in admitted_session_classes("source"):
+            raise ValueError("installed interactive head must be an admitted source class")
+        # A predicate can refer to a historical class even if it no longer launches.
+        for key in (policy.close_class, policy.repair_receiver_class, policy.checkout_history_class):
+            if not isinstance(key, str) or not key:
+                raise ValueError("installed interactive predicates need exact persisted class IDs")
+        return policy
+
+    def matches_close(self, session_class: str) -> bool:
+        return session_class == self.close_class
+
+    def matches_repair_receiver(self, session_class: str) -> bool:
+        return session_class == self.repair_receiver_class
+
+
+INTERACTIVE_SESSION_POLICY = InteractiveSessionPolicy.load(_HOST["interactive_sessions"])
+
+
+def interactive_head_session_class() -> str:
+    """Select the installed class for an interactive head, without granting authority."""
+    return INTERACTIVE_SESSION_POLICY.head_class
 
 
 def owner_question_plan_limit(session_class: str) -> int | None:

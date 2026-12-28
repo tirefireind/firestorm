@@ -43,7 +43,6 @@ from firestorm.bundles.actions import BINDINGS, for_job, prime_actions
 from firestorm.bundles.binding import CATCH_UP_V2, applied_chart, target_scope
 from firestorm.bundles.follow import AMBIENT
 from firestorm.bundles.mirror import mirror, mirror_text
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.bundles.prompt_fragments import fragment
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.stormfile import DEFS, DEFS_LABEL, library_loader
@@ -57,8 +56,10 @@ from firestorm.plugins.agent import (
     ASSIGNMENT_POLICY,
     DELEGATED_ANSWER_NAMESPACE,
     EFFICACY_AUDIT,
+    INTERACTIVE_SESSION_POLICY,
     conversation_policy,
     delegated_answer_job,
+    interactive_head_session_class,
 )
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
 from firestorm.plugins.forgejo import GREEN, ForgejoError, PullRequest, failed_action_runs
@@ -448,7 +449,7 @@ class Supervising:
             if storm.is_dir() or (
                 not (config.interactive or service.conversation)
                 and service.web_store.q.job_has_session_class(
-                    job_id=service.job_id, session_class=INTERACTIVE_IMPLEMENTER
+                    job_id=service.job_id, session_class=INTERACTIVE_SESSION_POLICY.checkout_history_class
                 ).present
             )
             else self.root
@@ -530,7 +531,7 @@ class Supervising:
 
     @property
     def _head_role(self) -> str:
-        return INTERACTIVE_IMPLEMENTER if self.config.interactive else HEAD
+        return interactive_head_session_class() if self.config.interactive else HEAD
 
     def keeps_alive(self, case: Any) -> bool:
         return self._is_head(case)

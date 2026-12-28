@@ -22,13 +22,18 @@ from firestorm.bundles import editing
 from firestorm.bundles.binding import resolve
 from firestorm.bundles.manifest import BundleError
 from firestorm.bundles.mirror import mirror, mirror_text
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER
 from firestorm.bundles.reconcile import project_direction_source
 from firestorm.bundles.review_report import FRAGMENT_REPORT_VERSION
 from firestorm.chat_models import validate_chat_model
 from firestorm.commands_catalog import slash_command
 from firestorm.http_metrics import MeteredRoute as Route
-from firestorm.plugins.agent import AUDIT_REPORT_GRANT, DEFAULT_CONVERSATION_MODE, conversation_policy, profile_for
+from firestorm.plugins.agent import (
+    AUDIT_REPORT_GRANT,
+    DEFAULT_CONVERSATION_MODE,
+    conversation_policy,
+    interactive_head_session_class,
+    profile_for,
+)
 from firestorm.plugins.forgejo import ForgejoError
 from firestorm.runtime.attachments import MAX_REQUEST_BYTES
 from firestorm.store import Store, watched
@@ -379,7 +384,7 @@ def watch_routes(
                         "ok": True,
                         "result": {
                             "job": own,
-                            "role": INTERACTIVE_IMPLEMENTER,
+                            "role": interactive_head_session_class(),
                             "title": (store.job(own) or {}).get("title"),
                         },
                     }

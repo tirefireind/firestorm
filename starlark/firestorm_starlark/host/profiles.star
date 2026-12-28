@@ -472,6 +472,14 @@ def host_policy():
             },
         },
         "conversation_lifecycle": _lifecycle,
+        # Launch selection and predicates over persisted class IDs are independent.
+        # These entries neither admit a session nor grant an operation.
+        "interactive_sessions": {
+            "head_class": "implementer",
+            "close_class": "implementer",
+            "repair_receiver_class": "implementer",
+            "checkout_history_class": "implementer",
+        },
         # The launch CLIs default to a worker; direct RunnerHost callers have
         # historically defaulted to a read-only coordination checkout.
         "runner_default": "mender",

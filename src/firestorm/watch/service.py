@@ -38,7 +38,7 @@ from firestorm.bundles.binding import (
 )
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.follow import conflict_phase
-from firestorm.bundles.personas import INTERACTIVE_IMPLEMENTER, SavedGraphBundle
+from firestorm.bundles.personas import SavedGraphBundle
 from firestorm.bundles.prompt_fragments import actor_prompt_environment
 from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
 from firestorm.bundles.rule_graph import RuleGraph
@@ -47,6 +47,7 @@ from firestorm.plugins.agent import (
     EFFICACY_AUDIT,
     conversation_policy,
     goal_session_routing,
+    interactive_head_session_class,
     profile_for,
     worktree_conversation_modes,
 )
@@ -645,7 +646,7 @@ class WatchService:
                 repository=repository,
             ),
         )
-        role = INTERACTIVE_IMPLEMENTER if config.interactive else (config.role or HEAD)
+        role = interactive_head_session_class() if config.interactive else (config.role or HEAD)
         settings = found["roles"].get(role) if found else None
         self.store.mailbox.configure(config.id, {**(settings.mailbox if settings else {}), "primary_role": role})
         reviewing = isinstance(self.work, Reviewing)

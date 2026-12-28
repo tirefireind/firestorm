@@ -41,6 +41,7 @@ from firestorm.bundles.replay import replay_bundle
 from firestorm.driver.main import _register_applied_jobs, _source_jobs
 from firestorm.events_view import EventFilters, read_events
 from firestorm.mailbox_policy import resolve_policy
+from firestorm.plugins import agent
 from firestorm.plugins.forgejo import Forgejo, ForgejoError, ForgejoMergeNeedsUpdate
 from firestorm.plugins.git import CheckoutError, GitRebase
 from firestorm.plugins.midden import Span
@@ -181,6 +182,52 @@ def test_applied_mailbox_policy_matches_standing_launch(tmp_path: Path) -> None:
     assert json.loads(policy["accepts"]) == declaration["accepts"]
     assert json.loads(policy["send_to"]) == declaration["send_to"]
     assert policy["max_queue_depth"] == 3 and policy["max_outbound_parked"] == 2
+
+
+def test_interactive_mailbox_policy_matches_standing_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = Rig(tmp_path)
+    apply(tmp_path, tmp_path)
+    stormfile = tmp_path / "stormfile" / "Stormfile"
+    text = (
+        stormfile.read_text()
+        .replace(
+            '    name = "prime",\n    role = "prime",',
+            '    name = "prime",\n    accepts = [],\n    max_queue_depth = 3,\n    role = "prime",',
+        )
+        .replace(
+            '    name = "implementer",\n    role = "mender",',
+            '    name = "implementer",\n    accepts = [],\n    max_queue_depth = 7,\n    role = "mender",',
+        )
+    )
+    stormfile.write_text(text)
+    install(build_stormfile(stormfile), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    # Both production paths must follow the selector, not a hardcoded class.
+    monkeypatch.setattr(
+        agent, "INTERACTIVE_SESSION_POLICY", replace(agent.INTERACTIVE_SESSION_POLICY, head_class="mender")
+    )
+    made = commands.create_supervisor(
+        rig.web,
+        name="chat",
+        title="Chat",
+        goal="Work",
+        project=rig.web.projects()[0],
+        mode="implementer",
+        instance_root=tmp_path,
+        template="cl-prime",
+    )
+    job = made["job_id"]
+    service = rig.make(job)
+    result = rig.tick(10, service)
+    assert not result.get("fault"), result
+    declaration = resolve_policy(rig.web, tmp_path, job)
+    assert declaration["primary_role"] == "mender"
+    assert declaration["name"] == "implementer"
+    assert declaration["max_queue_depth"] == 7
+    policy = rig.dispatch.watches.mailbox.policy(job)
+    assert policy["primary_role"] == declaration["primary_role"]
+    assert policy["name"] == declaration["name"]
+    assert policy["max_queue_depth"] == declaration["max_queue_depth"]
+    assert json.loads(policy["accepts"]) == declaration["accepts"]
 
 
 def test_saved_review_targets_keep_consumer_specific_match_rules(tmp_path: Path) -> None:
