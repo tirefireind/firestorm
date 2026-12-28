@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import fcntl
 import hashlib
 import json
 import math
@@ -54,6 +55,9 @@ from firestorm.runtime.journal import CLEAR_FIRST_OUTPUT_EVENTS, EventJournal, d
 from firestorm.runtime.live_transcript import LiveTranscript, complete_offset
 from firestorm.runtime.paths import (
     ACTIVATION_BAZEL_CACHE_DIR,
+    CHECKOUT_PIN,
+    checkout_identity,
+    read_checkout_pin,
     saved_transcript_cwd,
     session_files,
     valid_pi_session_id,
@@ -631,6 +635,7 @@ class RunnerHost:
         self.control_socket = control_socket
         self.events_socket = events_socket
         self.driver_socket = driver_socket or control_socket.with_name("driver.sock")
+        self._read_only_head: list[str | int] | None = None
         self.artifact_root = artifact_root or session_dir.parent / "artifacts"
         # This activation's own directory among the artifacts: its agent's sandbox can read and write it.
         self.agent_artifacts = self.artifact_root / hashlib.sha256(self.activation_id.encode()).hexdigest()[:16]
@@ -1040,7 +1045,12 @@ class RunnerHost:
         if self.unsandboxed:
             return None
         readonly = phase1 and self.phase_handoff.phase1_readonly_workspace
-        return prepare_session_sandbox(
+        pin = self.driver_socket.with_name(CHECKOUT_PIN)
+        refreshable = (
+            self.profile.filesystem == "host_read_only" and self.profile.allows("stable_head")
+            and not self.local_only and pin.is_file()
+        )
+        sandbox = prepare_session_sandbox(
             self.profile,
             self.session_dir,
             self.executable,
@@ -1060,7 +1070,10 @@ class RunnerHost:
             ),
             **({"readonly_workspace": True} if readonly else {}),
             **({"turn_fence": True} if phase1 and self.phase_handoff.mode == "first_write" else {}),
+            **({"checkout_pin": pin} if refreshable else {}),
         )
+        self._read_only_head = checkout_identity(self.cwd) if refreshable else None
+        return sandbox
 
     async def _start(self) -> None:
         sandbox_failure = None
@@ -1169,6 +1182,8 @@ class RunnerHost:
             if self.ledger_home is not None:
                 base_env["TATTLE_HOME"] = str(self.ledger_home.resolve())
         env = self.pi_environment()
+        if sandbox and self._read_only_head is not None:
+            env["FIRESTORM_CHECKOUT_PIN"] = str(self.driver_socket.with_name(CHECKOUT_PIN).resolve())
         if phase2:
             # Request overrides belong to the primary model, not the executor.
             env["FIRESTORM_MODEL_PARAMETERS"] = "{}"
@@ -1289,6 +1304,7 @@ class RunnerHost:
         )
         result["switching_model"] = self._model_switching
         result["pending_messages"] = self._has_unsettled_input()
+        result["read_only_head"] = self._read_only_head
         result["pi_session_id"] = self._state.get("sessionId")
         result["role"] = self.session_class
         result["task_ref"] = self.task_ref
@@ -2616,6 +2632,18 @@ class RunnerHost:
 
         if auth_retry is not None and auth_retry != (self._last_settled_sequence, self._auth_retry_fingerprint()):
             return {"command_id": command_id, "status": "failure_changed"}
+
+        if self._read_only_head is not None:
+            # No await between checking the receipt and journaling intent. A
+            # dispatcher holding LOCK_EX rechecks the summary before writing:
+            # it sees this intent or this admission sees the published pin.
+            try:
+                with self.driver_socket.with_name(CHECKOUT_PIN).open() as pin:
+                    fcntl.flock(pin, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    if read_checkout_pin(pin) is None:
+                        raise RuntimeError("read-only checkout is unverified; retry causal input when settled")
+            except OSError:
+                raise RuntimeError("read-only checkout is unavailable; retry causal input when settled") from None
 
         intent = self.journal.append(
             {"type": "command_intent", "command_id": command_id, "payload_hash": payload_hash}, durable=True

@@ -14,7 +14,7 @@ import compactAt from "./compact-at.ts";
 import hashline from "./hashline.ts";
 import lspDiagnostics from "./lsp-diagnostics.ts";
 import ttsr from "./ttsr.ts";
-import { registerNotices } from "./notices.ts";
+import { registerCheckoutPin, registerNotices } from "./notices.ts";
 import { tattle } from "../../../tattle/pi/src/extension.ts";
 
 type Json = Record<string, unknown>;
@@ -300,6 +300,7 @@ export default function (pi: ExtensionAPI) {
 	const ledgerHome = process.env.TATTLE_HOME?.trim();
 	if (ledgerHome) tattle(pi, { configPath: join(ledgerHome, "tattle.json") });
 	registerNotices(pi);
+	registerCheckoutPin(pi);
 	const timeoutConfig = JSON.parse(process.env.FIRESTORM_TOOL_TIMEOUTS || "{}") as unknown;
 	if (!timeoutConfig || typeof timeoutConfig !== "object" || Array.isArray(timeoutConfig) ||
 		Object.entries(timeoutConfig).some(([name, seconds]) => !/^[a-z][a-z0-9_]*$/.test(name) ||

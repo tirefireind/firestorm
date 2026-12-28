@@ -1028,19 +1028,8 @@ class ReviewCheckout:
     def session_branch(self, path: Path) -> str:
         return self._git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=path)
 
-    def resume_checkout(self, path: Path) -> ResumeCheckout:
-        """Inspect the managed head in place, without fetching, refreshing the index, or running filters."""
-
-        def read_git(*args: str) -> str:
-            result = self._git_process(
-                "--no-optional-locks", "--no-lazy-fetch", "-c", "core.fsmonitor=false", *args, cwd=path, timeout=2
-            )
-            if result.returncode:
-                if args[0] == "symbolic-ref" and result.returncode == 1:
-                    raise CheckoutError("HEAD is detached")
-                raise CheckoutError(f"Git could not verify the workspace ({args[0]})")
-            return result.stdout.rstrip("\n")
-
+    def _managed_head_admin(self, path: Path) -> Path:
+        """Resolve the host-managed linked head without letting Git discover a parent repository."""
         try:
             gitfile = path / ".git"
             marker = "gitdir: "
@@ -1066,6 +1055,70 @@ class ReviewCheckout:
                 or (git_dir / (git_dir / "gitdir").read_text().rstrip("\n")).resolve() != gitfile.resolve()
             ):
                 raise CheckoutError("worktree is not registered to its managed repository")
+            return git_dir
+        except CheckoutError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise CheckoutError("managed worktree identity could not be verified") from exc
+
+    def detached_head(self, path: Path) -> str:
+        """Name the commit of an existing managed, detached head; never operate on an attached branch."""
+        head = self._managed_head_admin(path) / "HEAD"
+        try:
+            if head.is_symlink() or not head.is_file():
+                raise CheckoutError("the managed worktree has no regular HEAD file")
+            sha = head.read_text().strip()
+        except (OSError, ValueError) as exc:
+            raise CheckoutError("could not read the managed head commit") from exc
+        if not _COMMIT_ID.fullmatch(sha):
+            raise CheckoutError("the managed head is not detached at an exact commit")
+        return sha
+
+    def verify_detached_head(self, path: Path, sha: str) -> None:
+        """Verify the commit and complete visible tree of the read-only, non-building head."""
+        if self.detached_head(path) != sha or self._git(
+            "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none", cwd=path,
+        ):
+            raise CheckoutError("the detached head does not have a clean checkout of the requested commit")
+
+    def restore_detached_head(self, path: Path, sha: str) -> None:
+        """Restore a managed head after a failed checkout, including partially written untracked files."""
+        self.detached_head(path)
+        if not _COMMIT_ID.fullmatch(sha):
+            raise CheckoutError("restoration requires an exact commit")
+        self._git("reset", "--hard", sha, cwd=path)
+        # No actor writes or builds here. Files from a failed checkout can be
+        # absent from the index and even ignored by the restored commit.
+        self._git("clean", "-ffdx", cwd=path)
+        self.verify_detached_head(path, sha)
+
+    def refresh_detached_head(self, path: Path, sha: str) -> None:
+        """Update only an existing detached head; it may be bind-mounted by a resident reader."""
+        self.detached_head(path)
+        if not _COMMIT_ID.fullmatch(sha):
+            raise CheckoutError("refresh requires an exact commit")
+        before = path.stat()
+        self._git("checkout", "--detach", "--force", sha, cwd=path)
+        self.verify_detached_head(path, sha)
+        after = path.stat()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise CheckoutError("the mounted worktree directory was replaced")
+
+    def resume_checkout(self, path: Path) -> ResumeCheckout:
+        """Inspect the managed head in place, without fetching, refreshing the index, or running filters."""
+
+        def read_git(*args: str) -> str:
+            result = self._git_process(
+                "--no-optional-locks", "--no-lazy-fetch", "-c", "core.fsmonitor=false", *args, cwd=path, timeout=2
+            )
+            if result.returncode:
+                if args[0] == "symbolic-ref" and result.returncode == 1:
+                    raise CheckoutError("HEAD is detached")
+                raise CheckoutError(f"Git could not verify the workspace ({args[0]})")
+            return result.stdout.rstrip("\n")
+
+        try:
+            git_dir = self._managed_head_admin(path)
             if read_git(
                 "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"
             ).splitlines() != [str(path.resolve()), str(git_dir), str(self.repo.resolve())]:

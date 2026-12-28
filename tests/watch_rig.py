@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from firestorm.plugins.forgejo import ForgejoError, PullRequest, Review
 from firestorm.plugins.git import CheckoutError, Fetched, ResumeCheckout
+from firestorm.runtime.paths import CHECKOUT_PIN, checkout_identity
 
 NOW = datetime(2026, 11, 22, 12, tzinfo=timezone.utc)
 TRUNK = "f" * 40
@@ -362,8 +363,15 @@ class FakeCheckout:
         return ResumeCheckout(str(path), str(path / ".git"), (0, 0), (0, 0), self.session_branch(path), sha)
 
     def checkout_at(self, path: Path, sha: str) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
         self.trees.append((path, sha))
         return path
+
+    def detached_head(self, path: Path) -> str:
+        return next(sha for tree, sha in reversed(self.trees) if tree == path)
+
+    def verify_detached_head(self, path: Path, sha: str) -> None:
+        assert self.detached_head(path) == sha
 
     def remote_branch(self, name: str) -> str | None:
         return next((pr.head_sha for pr in self.forgejo.pulls.values() if pr.head_ref == name), None)
@@ -420,13 +428,19 @@ class Runners:
             "last_sequence": 0,
             "last_compaction_sequence": 0,
             "budget": {"state": "within"},
+            "read_only_head": None,
         }
         if kwargs.get("start_idle"):
             self.summaries[kwargs["activation_id"]].update(
                 phase="running", agent_phase="idle", is_streaming=False, activation_started=True,
                 initial_status="accepted", start_idle=True,
             )
-        return SimpleNamespace(driver_socket=self.root / "driver" / kwargs["activation_id"] / "driver.sock")
+        driver = self.root / "driver" / kwargs["activation_id"] / "driver.sock"
+        if driver.with_name(CHECKOUT_PIN).is_file():
+            self.summaries[kwargs["activation_id"]].update(
+                phase="running", read_only_head=checkout_identity(kwargs["cwd"]),
+            )
+        return SimpleNamespace(driver_socket=driver)
 
     def pause_activation(self, activation_id: str) -> bool:
         if activation_id in self.summaries:

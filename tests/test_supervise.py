@@ -36,6 +36,7 @@ from firestorm.plugins.forgejo import Forgejo, ForgejoError, parse_pull
 from firestorm.plugins.git import CheckoutError, GitRebase, ReviewCheckout
 from firestorm.runtime.activation import ActivationManager, prime_harness_digests
 from firestorm.runtime.journal import EventJournal
+from firestorm.runtime.paths import CHECKOUT_PIN
 from firestorm.runtime.runner_host import RunnerHost
 from firestorm.statechart import StateChart
 from firestorm.store import AGENT_WAKE_MESSAGE_PREFIX, Store
@@ -1564,6 +1565,59 @@ def test_parked_chat_send_losing_promotion_returns_conflict(tmp_path, monkeypatc
         runtime.store.db.close()
 
 
+@pytest.mark.parametrize("legacy_binding", [False, True])
+def test_live_promotion_preserves_wake_delivery_and_writable_checkout(tmp_path: Path, legacy_binding: bool):
+    rig = Rig(tmp_path)
+    goal = "Drive the adapter work."
+    job = commands.create_agent(rig.web, mode="implementer", task=goal)["job_id"]
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(*args, cwd=remote):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    def commit(content):
+        (remote / "tracked.txt").write_text(content)
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", content)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-qb", "trunk")
+    old = commit("before")
+
+    def service_from_disk():
+        service = rig.make(job)
+        service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+        return service
+
+    chat = service_from_disk()
+    rig.tick(0, chat)
+    [launch] = rig.runners.launched
+    head, writable = launch["activation_id"], launch["cwd"]
+    assert launch["role"] != "supervisor"
+    branch = git("branch", "--show-current", cwd=writable)
+    assert branch and git("rev-parse", "HEAD", cwd=writable) == old
+    (writable / "tracked.txt").write_text("local edits")
+    (writable / "local.txt").write_text("untracked work")
+    commit("trusted ref advanced")
+    rig.settle(head)
+    if legacy_binding:
+        del rig.runners.summaries[head]["read_only_head"]
+    chat.work.records.event(job, "Continue from the retained head.", NOW + timedelta(seconds=1))
+    rig.web.promote_conversation(job)  # Keep the goal and live activation unchanged.
+    storm = service_from_disk()
+    rig.tick(10, storm)
+    assert storm.config.goal == goal and storm.conversation is None
+    assert rig.runners.launched == [launch]
+    assert "Continue from the retained head." in rig.told(head)
+    assert git("branch", "--show-current", cwd=writable) == branch
+    assert git("rev-parse", "HEAD", cwd=writable) == old
+    assert (writable / "tracked.txt").read_text() == "local edits"
+    assert (writable / "local.txt").read_text() == "untracked work"
+    assert not (storm.work.storm_root / "head").exists()
+    assert not (tmp_path / "driver" / head / CHECKOUT_PIN).exists()
+
+
 @pytest.mark.parametrize("parking_status", ["hibernated", "hibernating"])
 def test_promoting_a_parked_chat_preserves_edits_through_a_pr_follow_up(tmp_path, parking_status):
     rig = Rig(tmp_path)
@@ -2507,7 +2561,7 @@ def _working_rebase_repo(rig: Rig, tmp_path: Path, monkeypatch, *, conflict=Fals
     git.run("checkout", "trunk")
     trusted = commit("owner.rs" if conflict else "trunk.rs", "trusted callers\n", "Trusted upstream changes")
     checkout = ReviewCheckout(tmp_path / "mirror", str(repo))
-    rig.checkout = work.checkout = work.tasks.checkout = work.refreshes.checkout = checkout
+    work.tasks.checkout = work.refreshes.checkout = checkout
     work.ledgers.checkout = checkout
     monkeypatch.setattr(
         rig.forgejo,
@@ -2575,7 +2629,7 @@ def test_trusted_refresh_replays_working_commits_without_a_component_pr(tmp_path
     def push(row):
         assert row.target == WORKING and row.base_sha == old and row.trusted_sha == trusted
         branch = f"refs/heads/{WORKING}"
-        GitRebase(work.checkout.repo, {"name": "Claude", "email": "claude@claude.ai"}).run(
+        GitRebase(work.refreshes.checkout.repo, {"name": "Claude", "email": "claude@claude.ai"}).run(
             "push", f"--force-with-lease={branch}:{old}", "origin", f"{row.candidate}:{branch}"
         )
         rig.forgejo.pulls[pr.number] = replace(pr, head_sha=row.candidate)
@@ -2927,6 +2981,169 @@ def _opened(rig: Rig, head: str, number: int = 1401, *, base: str = WORKING) -> 
     rig.tick(80)
     rig.settle(head)
     rig.tick(90)
+
+
+def test_quiet_settled_prime_sweep_advances_the_mounted_checkout_in_place(tmp_path: Path, monkeypatch, caplog):
+    rig = Rig(tmp_path)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(*args, cwd=remote):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    def commit(content):
+        (remote / "tracked.txt").write_text(content)
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", content)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-qb", "trunk")
+    old = commit("before")
+    rig.service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+    head = rig.start()
+    [launch] = rig.runners.launched
+    path = launch["cwd"]
+    original = path.stat()
+    assert f"Checkout: {path} at trunk {old}" in rig.runners.prompts[head]
+    receipt = tmp_path / "driver" / head / CHECKOUT_PIN
+    receipt_inode = receipt.stat().st_ino
+
+    rig.settle(head)
+    rig.tick(1)  # Account for the ordinary first idle wake before moving the ref.
+    before = rig.told(head)
+    assert not rig.service.work.records.wake_events(rig.service.job_id)
+
+    (remote / "added.txt").write_text("new path")
+    new = commit("after")
+    summary = rig.runners.summaries[head]
+    for phase, streaming, pending in [("running", False, False), ("settled", True, False), ("settled", False, True)]:
+        summary.update(agent_phase=phase, is_streaming=streaming, pending_messages=pending)
+        rig.tick(10)
+        assert git("rev-parse", "HEAD", cwd=path) == old
+        assert (path / "tracked.txt").read_text() == "before"
+        assert not (path / "added.txt").exists()
+        assert rig.told(head) == before
+
+    rig.settle(head)
+    summary["pending_messages"] = False
+    fetch = rig.service.work.checkout.fetch_ref
+
+    def fetch_with_concurrent_input(ref):
+        result = fetch(ref)
+        summary["pending_messages"] = True  # An independent admission raced the first summary.
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.service.work.checkout, "fetch_ref", fetch_with_concurrent_input)
+        rig.tick(20)
+    assert git("rev-parse", "HEAD", cwd=path) == old
+    assert rig.told(head) == before
+
+    summary["pending_messages"] = False
+    rig.tick(30)
+    assert len(rig.runners.launched) == 1
+    current = path.stat()
+    assert (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino)
+    assert git("rev-parse", "HEAD", cwd=path) == new
+    assert (path / "tracked.txt").read_text() == "after"
+    assert (path / "added.txt").read_text() == "new path"
+    assert receipt.stat().st_ino == receipt_inode  # The receipt is also bind-mounted.
+    assert json.loads(receipt.read_text()).startswith(f"Checkout: {path} at trunk {new} ")
+    assert rig.told(head) == before  # No dispatcher event or follow-up is needed to publish the pin.
+
+    # A failed fetch must not mutate the leased tree or claim the newer remote SHA.
+    newer = commit("unreachable")
+
+    def offline(_ref):
+        raise CheckoutError("simulated offline trusted ref")
+
+    rig.settle(head)
+    rig.service.work.records.event(rig.service.job_id, "Try another update.", NOW + timedelta(seconds=39))
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.service.work.checkout, "fetch_ref", offline)
+        asyncio.run(rig.service.work._wake(NOW + timedelta(seconds=40)))
+    assert "simulated offline trusted ref" in caplog.text
+    assert git("rev-parse", "HEAD", cwd=path) == new
+    assert json.loads(receipt.read_text()).startswith(f"Checkout: {path} at trunk {new} ")
+    assert newer not in receipt.read_text()
+    assert "Try another update." in rig.told(head)
+
+
+def test_failed_prime_checkout_restores_visible_files_before_readmission(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(*args, cwd=remote):
+        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+    def commit():
+        git("add", "-f", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture")
+        return git("rev-parse", "HEAD")
+
+    git("init", "-qb", "trunk")
+    (remote / ".gitignore").write_text("a-new.txt\n")
+    (remote / "tracked.txt").write_text("before")
+    old = commit()
+    rig.service.checkout_for = lambda _config, root: ReviewCheckout(root, str(remote))
+    head = rig.start()
+    [launch] = rig.runners.launched
+    path = launch["cwd"]
+    inode = path.stat().st_ino
+    git("config", "filter.reject.smudge", "false", cwd=path)
+    git("config", "filter.reject.required", "true", cwd=path)
+    (remote / ".gitattributes").write_text("z-fail.txt filter=reject\n")
+    (remote / "a-new.txt").write_text("partially written by checkout")
+    (remote / "tracked.txt").write_text("after")
+    (remote / "z-fail.txt").write_text("required filter will fail")
+    commit()
+    receipt = tmp_path / "driver" / head / CHECKOUT_PIN
+    checkout = rig.service.work.checkout
+    restore = checkout.restore_detached_head
+
+    def cannot_restore(worktree, sha):
+        assert (worktree / "a-new.txt").exists(), "exercise Git's partially written checkout"
+        assert json.loads(receipt.read_text()) is None, "pin must be invalidated before Git writes"
+        raise CheckoutError("simulated failure while restoring")
+
+    rig.settle(head)
+    rig.service.work.records.event(rig.service.job_id, "Inspect the checkout after refresh.", NOW)
+    with monkeypatch.context() as patch:
+        patch.setattr(checkout, "restore_detached_head", cannot_restore)
+        rig.tick(10)
+    assert not rig.told(head)
+    assert json.loads(receipt.read_text()) is None
+    assert (path / "a-new.txt").exists()
+
+    def restore_with_assertion(worktree, sha):
+        assert json.loads(receipt.read_text()) is None
+        restore(worktree, sha)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checkout, "restore_detached_head", restore_with_assertion)
+        rig.tick(20)
+    assert path.stat().st_ino == inode
+    assert git("rev-parse", "HEAD", cwd=path) == old
+    assert (path / "tracked.txt").read_text() == "before"
+    assert not (path / "a-new.txt").exists()
+    assert not (path / "z-fail.txt").exists()
+    assert not git("status", "--porcelain", "--ignored", cwd=path)
+    assert json.loads(receipt.read_text()).startswith(f"Checkout: {path} at trunk {old} ")
+    assert "Inspect the checkout after refresh." in rig.told(head)
+
+
+@pytest.mark.parametrize("excluded", ["interactive", "conversation", "fork"])
+def test_checkout_refresh_refuses_non_prime_workspaces(tmp_path: Path, excluded: str):
+    work = supervise.Supervising.__new__(supervise.Supervising)
+    work.service = SimpleNamespace(
+        config=SimpleNamespace(id="head", interactive=excluded == "interactive", apex=False),
+        conversation=excluded == "conversation",
+        web_store=SimpleNamespace(fork_metadata=lambda _job: excluded == "fork"),
+    )
+    work.checkout = SimpleNamespace(fetch_ref=lambda *_: pytest.fail("excluded checkout must not fetch"))
+    work._head_worktree = lambda: pytest.fail("excluded checkout must not be inspected")
+    assert asyncio.run(work._refresh_head_checkout("head", tmp_path / "driver.sock", None, {}, NOW)) == ""
 
 
 def test_every_wake_carries_the_present_and_only_what_needs_the_head_wakes_it(tmp_path: Path):
@@ -4209,6 +4426,10 @@ def test_prime_prompt_names_the_mounted_checkout(aliased_checkout_rig, monkeypat
     activation = rig.start()
     assert rig.runners.launched[-1]["cwd"] == checkout
     assert f"{checkout.resolve()} is a checkout of trunk" in rig.runners.prompts[activation]
+    expected = f"Checkout: {checkout.resolve()} at trunk {TRUNK} (Git metadata is host-side)."
+    assert expected in rig.runners.prompts[activation]
+    receipt = rig.runners.root / "driver" / activation / CHECKOUT_PIN
+    assert json.loads(receipt.read_text()) == expected
 
 
 def test_spare_capacity_searches_the_highest_uncovered_ready_item_with_a_worker_running(aliased_checkout_rig, monkeypatch):

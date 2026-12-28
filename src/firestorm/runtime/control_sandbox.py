@@ -131,6 +131,7 @@ def prepare_control_sandbox(
     executable: str,
     *,
     readable_worktree: Path | None = None,
+    checkout_pin: Path | None = None,
     writable_worktree: Path | None = None,
     bazel_cache_dir: Path | None = None,
     artifact_dir: Path | None = None,
@@ -150,6 +151,8 @@ def prepare_control_sandbox(
     """Expose Pi, its session, and only the requested worktree access."""
     if canonical_workspace and (readable_worktree is None or writable_worktree or isolated_worktree or ledger_home):
         raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
+    if checkout_pin is not None and (readable_worktree is None or canonical_workspace or isolated_worktree):
+        raise ValueError("a checkout pin requires a host read-only worktree")
     if readonly_workspace and (writable_worktree is None or canonical_workspace or isolated_worktree):
         raise ValueError("a same-path read-only workspace requires a source worktree")
     if activation_cache_dir is not None and not (canonical_workspace or readonly_workspace):
@@ -271,6 +274,15 @@ def prepare_control_sandbox(
             mounts.append((readable_worktree, readable_worktree, "--ro-bind"))
             if not isolated_worktree:
                 linked_head = _linked_worktree_head(readable_worktree)
+        if checkout_pin is not None:
+            # A mutable checkout uses the receipt, never a bind of Git's HEAD
+            # inode. Still find the store to keep it out of all other mounts.
+            if linked_head is None:
+                raise ValueError("a checkout pin requires a registered linked worktree")
+            receipt = _extra_readable_source(checkout_pin)
+            if receipt is None or not receipt.is_file() or _overlap(receipt, readable_worktree):
+                raise ValueError("checkout pin must be a regular file outside its worktree")
+            mounts.append((receipt, receipt, "--ro-bind"))
     if writable_worktree is None and not canonical_workspace:
         # A reading role's own paths beyond its worktree; a writing role's are checked below,
         # against the worktree and Git store it may write.
@@ -448,14 +460,15 @@ def prepare_control_sandbox(
         if any(_overlap(readable_worktree, path) or _overlap(common, path) for path in populated):
             raise ValueError("canonical workspace or Git store overlaps a system mount")
     if linked_head is not None:
-        # HEAD lives at <common>/worktrees/<slot>/HEAD. Only that file may
-        # enter the namespace; the parent directories below are empty scaffolding.
+        # Do not let another mount expose the Git store. For fixed checkouts
+        # only, HEAD may enter at <common>/worktrees/<slot>/HEAD below.
         store = linked_head.parents[2]
         if any(_overlap(store, path) for path in populated) or any(
             _overlap(store, source) or _overlap(store, target) for source, target, _kind in mounts
         ):
             raise ValueError("linked worktree Git storage overlaps another sandbox mount")
-        mounts.append((linked_head, linked_head, "--ro-bind"))
+        if checkout_pin is None:
+            mounts.append((linked_head, linked_head, "--ro-bind"))
     parents = {parent for _src, target, _kind in mounts for parent in target.parents if parent != Path("/")}
     parents.update((tank_config if isolated_worktree else config, home / ".cache"))
     for parent in sorted(parents, key=lambda path: (len(path.parts), str(path))):
@@ -503,6 +516,7 @@ def prepare_session_sandbox(
     executable: str,
     *,
     worktree: Path,
+    checkout_pin: Path | None = None,
     bazel_cache_dir: Path | None = None,
     artifact_dir: Path | None = None,
     readable_paths: tuple[Path, ...] = (),
@@ -518,6 +532,8 @@ def prepare_session_sandbox(
 ) -> ControlSandbox:
     """Translate installed filesystem policy into the mounts for this session."""
     filesystem = profile.filesystem
+    if checkout_pin is not None and filesystem != "host_read_only":
+        raise ValueError("a checkout pin requires a host read-only filesystem")
     if readonly_workspace and (canonical_workspace or filesystem not in {"source_read_only", "source_writable"}):
         raise ValueError("a same-path read-only workspace requires a source worktree")
     # Keep legacy mount requests unchanged when optional bindings are absent.
@@ -558,6 +574,7 @@ def prepare_session_sandbox(
             extension_path=extension_path,
             extra_readable=readable_paths,
             ledger_home=ledger_home,
+            **({"checkout_pin": checkout_pin} if checkout_pin is not None else {}),
             **host_mount,
         )
     if filesystem in {"source_read_only", "source_writable"}:

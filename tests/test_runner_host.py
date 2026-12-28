@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -39,7 +40,7 @@ from firestorm.runtime.boot_identity import current_boot_id
 from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal, runner_journal_path
 from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES, LiveTranscript
-from firestorm.runtime.paths import control_cwd
+from firestorm.runtime.paths import CHECKOUT_PIN, control_cwd, write_checkout_pin
 from firestorm.runtime.pi_credentials import ABSENT, CredentialCache, auth_path
 from firestorm.runtime.pi_resources import HeadPiResources, SkillBinding, head_pi_resources, stage_head_pi_resources
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
@@ -2985,6 +2986,52 @@ def test_pi_writer_rechecks_mailbox_deadline_after_lock_wait():
         with pytest.raises(CommandExpired):
             await task
         assert not written and not rpc.pending
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("auth_recovery", [False, True])
+def test_read_only_head_defers_input_admission_during_host_refresh(tmp_path: Path, auth_recovery: bool):
+    async def exercise():
+        host = RunnerHost(
+            activation_id="checkout-refresh",
+            cwd=tmp_path,
+            session_dir=tmp_path / "pi",
+            journal_path=tmp_path / "events.jsonl",
+            control_socket=tmp_path / "c.sock",
+            events_socket=tmp_path / "e.sock",
+        )
+        stat = tmp_path.stat()
+        host._read_only_head = [str(tmp_path), stat.st_dev, stat.st_ino]
+        command = AsyncMock(return_value={"success": True})
+        host.rpc = SimpleNamespace(command=command)
+        host._phase = "running"
+        request = {"command_id": "next-turn", "message": "Read the checkout."}
+        retry = None
+        if auth_recovery:
+            # Credential recovery is another direct input; even a current retry
+            # must pass the same checkout fence as an owner or mailbox turn.
+            settled = host.journal.append({"type": "agent_settled"})["sequence"]
+            host._last_settled_sequence = settled
+            host._auth_retry_fingerprint = lambda: "a" * 64
+            retry = (settled, "a" * 64)
+        pin = host.driver_socket.with_name(CHECKOUT_PIN)
+        with pin.open("w+") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            write_checkout_pin(stream, None)
+            with pytest.raises(RuntimeError, match="checkout is unavailable; retry causal input when settled"):
+                await host.send_message(request, auth_retry=retry)
+        with pytest.raises(RuntimeError, match="checkout is unverified; retry causal input when settled"):
+            await host.send_message(request, auth_retry=retry)
+        assert not host.driver_summary()["pending_messages"]
+        command.assert_not_awaited()
+        inode = pin.stat().st_ino
+        with pin.open("r+") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            write_checkout_pin(stream, "Checkout: /mounted at trunk " + "a" * 40)
+        assert pin.stat().st_ino == inode
+        assert (await host.send_message(request, auth_retry=retry))["status"] == "accepted"
+        assert host.driver_summary()["pending_messages"]
 
     asyncio.run(exercise())
 

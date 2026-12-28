@@ -3,12 +3,39 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
+from typing import TextIO
 
+CHECKOUT_PIN = "checkout-pin.json"
 ROOM_CONTEXT_FILE = "room-context.jsonl"
 ACTIVATION_BAZEL_CACHE_DIR = "bazel-cache"
 CANONICAL_WORKSPACE = Path("/workspace")
+
+def checkout_identity(path: Path) -> list[str | int]:
+    stat = path.stat()
+    return [str(path.resolve()), stat.st_dev, stat.st_ino]
+
+
+def read_checkout_pin(stream: TextIO) -> str | None:
+    """The runner and Pi use the same host-published pin; missing/invalid content is not ready."""
+    stream.seek(0)
+    try:
+        line = json.load(stream)
+    except ValueError:
+        return None
+    return line if isinstance(line, str) and line.startswith("Checkout: ") else None
+
+
+def write_checkout_pin(stream: TextIO, line: str | None) -> None:
+    """Persist a ready or quarantined pin under its exclusive lock without replacing its bind inode."""
+    stream.seek(0)
+    stream.truncate()
+    json.dump(line, stream)
+    stream.flush()
+    os.fsync(stream.fileno())
+
 
 # Pi's CLI session ID grammar, bounded to fit a filename component.
 _PI_SESSION_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?")

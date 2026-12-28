@@ -27,6 +27,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 from collections import Counter
@@ -65,7 +66,15 @@ from firestorm.plugins.git import CheckoutError, ResumeCheckout, legacy_refresh_
 from firestorm.plugins.midden import Span
 from firestorm.plugins.saved import SEARCH
 from firestorm.runtime.activation import prime_harness_digests
-from firestorm.runtime.paths import control_cwd, saved_transcript_cwd, worker_pi_transcript
+from firestorm.runtime.paths import (
+    CHECKOUT_PIN,
+    checkout_identity,
+    control_cwd,
+    read_checkout_pin,
+    saved_transcript_cwd,
+    worker_pi_transcript,
+    write_checkout_pin,
+)
 from firestorm.runtime.runner_client import settled_model_failure
 from firestorm.topics import TopicStore
 from firestorm.trackers.tattle import TattleError
@@ -3101,7 +3110,7 @@ class Supervising:
             start=start,
         )
 
-    def _state(self, now: datetime) -> str:
+    def _state(self, now: datetime, *, checkout: str = "") -> str:
         """What a starting or resumed head is handed: what is open, never what has finished; the ledgers
         that matter; the plan's frontier; and its objective, subgoals and rubric."""
         config = self.config
@@ -3120,6 +3129,7 @@ class Supervising:
         return "\n".join(
             [
                 *([mirror_text(seen)] if seen else []),
+                *([checkout] if checkout else []),
                 self._allocation_guidance(),
                 "",
                 "Your branches:",
@@ -3286,6 +3296,15 @@ class Supervising:
         attempt = len(heads) + 1
         pin = "resume" if reload else resume_checkout.sha if resume_checkout else trunk_sha
         activation_id = self.service.activation_id("sv", 0, pin, attempt)
+        if self._pins_head_checkout():
+            checkout_sha = trunk_sha or self.checkout.detached_head(worktree)
+            try:
+                self.checkout.verify_detached_head(worktree, checkout_sha)
+            except CheckoutError:
+                if reload:
+                    raise  # Reload promises to retain its verified checkout.
+                self.checkout.restore_detached_head(worktree, checkout_sha)
+            self._seed_checkout_pin(activation_id, worktree, checkout_sha)
         context = dict(
             job=config.id,
             title=config.title,
@@ -3302,7 +3321,9 @@ class Supervising:
             slots=config.slots,
             resumed=bool(saved),
             local_only=bool(fork),
-            state="" if start_idle or conversation or config.interactive else self._state(now),
+            state="" if start_idle or conversation or config.interactive else self._state(
+                now, checkout=self._checkout_line(worktree, trunk_sha) if trunk_sha and not fork else "",
+            ),
         )
         # It is told its subgoals as they stand now; a later restatement is told as superseding them.
         self._told_subgoals = config.subgoals
@@ -3452,6 +3473,110 @@ class Supervising:
         scopes = self._consultation_scopes(head.activation_id)
         return self.unaccounted_rows_count(exclude_scope=scopes) > 0 and self._has_free_implementer_capacity()
 
+    def _pins_head_checkout(self) -> bool:
+        config = self.config
+        return not (
+            config.interactive or self.service.conversation or config.apex
+            or self.service.web_store.fork_metadata(config.id)
+        )
+
+    def _seed_checkout_pin(self, activation: str, path: Path, sha: str) -> None:
+        pin = self.service.instance_root / "driver" / activation / CHECKOUT_PIN
+        try:
+            pin.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with os.fdopen(os.open(pin, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                write_checkout_pin(stream, self._checkout_line(path, sha))
+        except OSError as exc:
+            raise CheckoutError(f"could not publish the initial checkout pin: {exc}") from exc
+
+    def _checkout_line(self, path: Path, sha: str) -> str:
+        return f"Checkout: {path.resolve()} at {self.config.trusted_ref} {sha} (Git metadata is host-side)."
+
+    @staticmethod
+    def _checkout_quiescent(summary: dict[str, Any]) -> bool:
+        phase = summary.get("agent_phase")
+        ready = phase == "idle" and summary.get("start_idle") and summary.get("activation_started")
+        return (phase == "settled" or ready) and not any(
+            summary.get(key) for key in ("is_streaming", "pending_messages", "active_tools", "compacting", "switching_model")
+        )
+
+    async def _refresh_head_checkout(
+        self, activation: str, socket: Path, driver: Any, summary: dict[str, Any], now: datetime,
+    ) -> str | None:
+        """Refresh even on quiet sweeps; None defers a wake, text is only for legacy runners."""
+        if not self._pins_head_checkout():
+            return ""
+        legacy = "read_only_head" not in summary
+        if not legacy and summary["read_only_head"] is None:
+            # Promotion can retain a live runner from the old conversation.
+            # Its launch binding, not today's job config, determines eligibility.
+            return ""
+        if not self._checkout_quiescent(summary):
+            return None
+        config = self.config
+        path = self._head_worktree()  # Never use the retained writable chat worktree after promotion.
+        if legacy and not path.exists():
+            return ""  # A retained pre-protocol runner may still use the conversation path.
+        try:
+            identity = checkout_identity(path)
+            if not legacy and summary["read_only_head"] != identity:
+                raise CheckoutError("resident runner is not reading the managed head directory")
+            old = self.checkout.detached_head(path)
+        except (OSError, CheckoutError) as exc:
+            log.warning("could not inspect the read-only head of %s: %s", config.id, exc)
+            return "" if legacy else None
+        try:
+            target = self.checkout.fetch_ref(config.trusted_ref)
+        except (OSError, CheckoutError) as exc:
+            log.warning("could not fetch %s for the read-only head of %s: %s", config.trusted_ref, config.id, exc)
+            target = old  # The local pin may still need recovery after an interrupted refresh.
+        if legacy:
+            # Pre-fence runners cannot safely share mutation with owner/mailbox admission.
+            if target != old and await self._rotate_settled_head(
+                activation, driver, now, "it predates the checkout refresh fence",
+            ):
+                return None
+            return self._checkout_line(path, old)
+        try:
+            with socket.with_name(CHECKOUT_PIN).open("r+") as pin:
+                fcntl.flock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if old == target and read_checkout_pin(pin) == self._checkout_line(path, old):
+                    return ""
+                # An owner or mailbox admission can race the first summary while
+                # fetching. Recheck now that new inputs cannot take the pin.
+                current = await driver.summary()
+                if current.get("phase") != "running" or not self._checkout_quiescent(current):
+                    return None
+                if current.get("read_only_head") != identity or checkout_identity(path) != identity:
+                    raise CheckoutError("resident runner is no longer reading the managed head directory")
+                old = self.checkout.detached_head(path)
+                if read_checkout_pin(pin) != self._checkout_line(path, old):
+                    # A dispatcher may have died before completing the transition.
+                    write_checkout_pin(pin, None)
+                    self.checkout.restore_detached_head(path, old)
+                if old != target:
+                    write_checkout_pin(pin, None)
+                    try:
+                        self.checkout.refresh_detached_head(path, target)
+                    except CheckoutError as exc:
+                        log.warning("could not refresh the read-only head of %s: %s", config.id, exc)
+                        if checkout_identity(path) != identity:
+                            raise CheckoutError("cannot restore a replaced worktree directory") from exc
+                        self.checkout.restore_detached_head(path, old)
+                        target = old
+                if checkout_identity(path) != identity:
+                    raise CheckoutError("the mounted worktree directory was replaced")
+                write_checkout_pin(pin, self._checkout_line(path, target))
+        except BlockingIOError:
+            # Pi can already hold the pin for an extension-triggered turn. Do
+            # not mutate it; ordinary delivery still uses runner/Pi admission.
+            return ""
+        except (OSError, RuntimeError) as exc:
+            log.warning("could not verify the read-only head of %s: %s", config.id, exc)
+            return None  # A failed restoration leaves the pin quarantined, including for direct inputs.
+        return ""  # Pi receives the actual pin at turn admission, independent of wake delivery.
+
     async def _wake(self, now: datetime) -> None:
         """Tell a settled head everything that happened since it last heard, and wake one that
         has stalled with nothing in flight, once for each stall."""
@@ -3459,7 +3584,8 @@ class Supervising:
         if not heads:
             return
         activation = heads[0].activation_id
-        driver = self.service.driver(self.service.instance_root / "driver" / activation / "driver.sock")
+        socket = self.service.instance_root / "driver" / activation / "driver.sock"
+        driver = self.service.driver(socket)
         try:
             summary = await driver.summary()
         except (OSError, ConnectionError, RuntimeError):
@@ -3472,6 +3598,9 @@ class Supervising:
             return
         if self.service.conversation:
             await self._tell_head(activation, self.records.wake_events(self.config.id), now)
+            return
+        checkout = await self._refresh_head_checkout(activation, socket, driver, summary, now)
+        if checkout is None:
             return
         guidance, limits = self._allocation_guidance(), (self.allocation.tokens, dict(self.allocation.limits))
         if self._announced_allocation != guidance:
@@ -3506,11 +3635,13 @@ class Supervising:
         restated = self._told_subgoals != subgoals
         full_context = restated or compacted or compaction_seq is None
         standing = self._standing(include_objective=full_context, compacted=compacted, restated=restated)
+        if checkout:
+            checkout = f"\n\n{checkout}"
         if await self._tell_head(
             activation,
             events,
             now,
-            f"\n\nWhat stands now:\n{self._present()}\n\n{standing}"
+            f"{checkout}\n\nWhat stands now:\n{self._present()}\n\n{standing}"
             + self.service.web_store.topics.context(self.config.id, now),
             expected_compaction_sequence=compaction_seq,
             # Pi may compact while preparing the notice-triggered turn, after runner admission.
@@ -3575,6 +3706,9 @@ class Supervising:
         current = prime_harness_digests(actions=self.service.bound.actions_manifest)
         if not any(old and new and old != new for old, new in zip(previous, current, strict=True)):
             return False
+        return await self._rotate_settled_head(activation, driver, now, "the bound Firestorm tool harness changed")
+
+    async def _rotate_settled_head(self, activation: str, driver: Any, now: datetime, reason: str) -> bool:
         if self.records.head(activation).goal_digest != self._goal_digest():
             return False  # The goal-change path owns this head's retirement.
         store = self.service.web_store
@@ -3598,9 +3732,9 @@ class Supervising:
                     "rotated",
                     now,
                     stop_accepted=True,
-                    detail="the bound Firestorm tool harness changed",
+                    detail=reason,
                 )
         except (OSError, RuntimeError, TimeoutError, ValueError):
             return False
-        log.info("rotated settled prime %s on %s after its tool harness changed", activation, self.config.id)
+        log.info("rotated settled head %s on %s: %s", activation, self.config.id, reason)
         return True
