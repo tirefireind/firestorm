@@ -145,6 +145,7 @@ def prepare_control_sandbox(
     canonical_workspace: bool = False,
     readonly_workspace: bool = False,
     activation_cache_dir: Path | None = None,
+    credentials_dir: Path | None = None,
 ) -> ControlSandbox:
     """Expose Pi, its session, and only the requested worktree access."""
     if canonical_workspace and (readable_worktree is None or writable_worktree or isolated_worktree or ledger_home):
@@ -187,25 +188,32 @@ def prepare_control_sandbox(
         raise RuntimeError("Firestorm Pi extension is unavailable to the control sandbox")
     extension = extension_entry.parent.parent
     home = Path.home()
-    config = home / ".pi/agent"
+    config = home / ".pi/agent"  # Pi's default location inside the sandbox.
+    host_config = config if isolated_worktree or credentials_dir is None else credentials_dir
     # Pi's OAuth refresh takes an auth.json.lock directory beside auth.json and
     # writes rotated tokens to auth.json. Share that directory with host Pi so
     # proper-lockfile serializes refreshes, then cover every unrelated entry.
-    if config.is_symlink():
+    if host_config.is_symlink():
         raise RuntimeError("Pi agent directory must not be a symlink")
     allowed_config = {"auth.json", "auth.json.lock", "models.json", "models-store.json"}
     config_masks: list[tuple[Path, bool]] = []
-    if config.is_dir() and not isolated_worktree:
+    if not isolated_worktree:
+        # The sandbox must see future auth-file creation as well as replacement.
+        # Never start Pi with a private empty config in place of the shared bind.
+        try:
+            host_config.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError as exc:
+            raise RuntimeError("cannot establish the shared Pi agent directory") from exc
         neutral = session_dir.parent / "empty-config.json"
         if neutral.is_symlink():
             raise RuntimeError("neutral Pi configuration must not be a symlink")
         neutral.write_text("{}\n")
         neutral.chmod(0o600)
-        for entry in config.iterdir():
+        for entry in host_config.iterdir():
             if entry.is_symlink():
                 raise RuntimeError("Pi agent directory contains a symlink")
             if entry.name not in allowed_config:
-                config_masks.append((entry, entry.is_dir()))
+                config_masks.append((config / entry.name, entry.is_dir()))
     mounts: list[tuple[Path, Path, str]] = [(session_dir, session_dir, "--bind")]
     # The transcript's kept files (attachments it names by path), read-only to every policy: the runner writes them.
     kept = session_files(session_dir)
@@ -214,7 +222,7 @@ def prepare_control_sandbox(
     kept.mkdir(mode=0o700, exist_ok=True)
     mounts.append((kept, kept, "--ro-bind"))
     tank_config = Path("/tmp/firestorm-fish-config")
-    settings = config / "settings.json"
+    settings = host_config / "settings.json"
     if settings.is_symlink():
         raise RuntimeError("Pi settings must not be a symlink")
     if settings.is_file() and (reserves := _compaction_reserves(settings)):
@@ -223,7 +231,7 @@ def prepare_control_sandbox(
             raise RuntimeError("compaction settings must not be a symlink")
         snapshot.write_text(json.dumps(reserves))
         snapshot.chmod(0o600)
-        config_masks = [(entry, directory) for entry, directory in config_masks if entry != settings]
+        config_masks = [(entry, directory) for entry, directory in config_masks if entry.name != settings.name]
         destination = (tank_config if isolated_worktree else config) / "settings.json"
     else:
         snapshot = None
@@ -239,12 +247,11 @@ def prepare_control_sandbox(
                 mounts.append((source, tank_config / name, "--ro-bind"))
     else:
         mounts.append((extension, extension, "--ro-bind"))
-        if config.is_dir():
-            mounts.append((config, config, "--bind"))
-            for name in ("models.json", "models-store.json"):
-                path = config / name
-                if path.is_file():
-                    mounts.append((path, path, "--ro-bind"))
+        mounts.append((host_config, config, "--bind"))
+        for name in ("models.json", "models-store.json"):
+            path = host_config / name
+            if path.is_file():
+                mounts.append((path, config / name, "--ro-bind"))
         if writable_worktree is None and not canonical_workspace:
             mounts.insert(0, (private_cwd, private_cwd, "--bind"))
     if turn_fence:
@@ -468,7 +475,13 @@ def prepare_control_sandbox(
         if build_worktree is not None and not isolated_worktree
         else "/usr/bin:/bin"
     )
-    env = {"PATH": path, "HOME": str(home), "LANG": os.environ.get("LANG", "C.UTF-8"), **cache_env}
+    env = {
+        "PATH": path,
+        "HOME": str(home),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "PI_CODING_AGENT_DIR": str(config),
+        **cache_env,
+    }
     if runtime_dir:
         env["XDG_RUNTIME_DIR"] = runtime_dir
     if isolated_worktree:
@@ -501,13 +514,15 @@ def prepare_session_sandbox(
     canonical_workspace: bool = False,
     readonly_workspace: bool = False,
     activation_cache_dir: Path | None = None,
+    credentials_dir: Path | None = None,
 ) -> ControlSandbox:
     """Translate installed filesystem policy into the mounts for this session."""
     filesystem = profile.filesystem
     if readonly_workspace and (canonical_workspace or filesystem not in {"source_read_only", "source_writable"}):
         raise ValueError("a same-path read-only workspace requires a source worktree")
-    # Keep the normal profile's mount request unchanged when handoff is absent.
+    # Keep legacy mount requests unchanged when optional bindings are absent.
     turn_mount = {"turn_fence": True} if turn_fence else {}
+    host_mount = turn_mount | ({"credentials_dir": credentials_dir} if credentials_dir is not None else {})
     if canonical_workspace:
         if filesystem != "source_read_only":
             raise ValueError("a canonical workspace requires a sandboxed read-only source worktree")
@@ -523,7 +538,7 @@ def prepare_session_sandbox(
             local_only=local_only,
             canonical_workspace=True,
             activation_cache_dir=activation_cache_dir,
-            **turn_mount,
+            **host_mount,
         )
     if filesystem in {"room_read_only", "room_writable"}:
         return prepare_control_sandbox(
@@ -543,7 +558,7 @@ def prepare_session_sandbox(
             extension_path=extension_path,
             extra_readable=readable_paths,
             ledger_home=ledger_home,
-            **turn_mount,
+            **host_mount,
         )
     if filesystem in {"source_read_only", "source_writable"}:
         # Both can build and test in the checkout. Only the writable policy can move Git refs.
@@ -561,7 +576,7 @@ def prepare_session_sandbox(
             cache_root=cache_root,
             **({"readonly_workspace": True} if readonly_workspace else {}),
             **({"activation_cache_dir": activation_cache_dir} if activation_cache_dir is not None else {}),
-            **turn_mount,
+            **host_mount,
         )
     raise ValueError(f"unknown sandbox filesystem policy: {filesystem}")
 

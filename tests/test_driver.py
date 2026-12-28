@@ -11,6 +11,7 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,6 +21,8 @@ from watch_rig import NOW, FakeCheckout, FakeForgejo, Runners, pull
 from firestorm.driver import main
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.driver.watches import WatchDispatch
+from firestorm.runtime.runner_client import DriverClient
+from firestorm.runtime.runner_host import RunnerHost
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.audit import SLOT, ResourceAudit
@@ -159,6 +162,175 @@ class Rig:
         [started] = await self.dispatch.grant()
         assert started["job"] == job_id and started["activation_id"] is not None, started
         return started
+
+
+def test_auth_file_change_interrupts_dispatcher_sleep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "_WAKE_FILE_POLL_INTERVAL", 0.01)
+    with ExitStack() as stack:
+        dispatch = Rig(tmp_path, stack).dispatch
+
+        async def exercise() -> None:
+            dispatch.refresh()
+            waiting = asyncio.Event()
+
+            class ObservedEvent(asyncio.Event):
+                async def wait(self) -> bool:
+                    waiting.set()
+                    return await super().wait()
+
+            sleeper = asyncio.create_task(
+                main._sleep_or_wake(tmp_path / "dispatch.wake", 300, 0, ObservedEvent(), dispatch.credentials_changed)
+            )
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            (tmp_path / "auth.json").write_text("{}")
+            await asyncio.wait_for(sleeper, timeout=2)
+            dispatch.refresh()
+            assert not dispatch.credentials_changed()
+
+        asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("head", ["conversation", "prime"])
+def test_resident_auth_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: str) -> None:
+    credentials = tmp_path / "auth.json"
+    credentials.write_text('{"openai":{"key":"old"},"openrouter":{"key":"other"}}')
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = rig.conversation() if head == "conversation" else commands.create_supervisor(
+            rig.web, name="auth", title="Auth retry", goal="Test retry",
+            project={"name": "o/r", "forge": "https://forge.example", "clone": str(tmp_path / "project")},
+        )["job_id"]
+        clients = {}
+        fake_driver = rig.runners.driver
+
+        def driver(path: Path):
+            return clients.get(path.parent.name) or fake_driver(path)
+
+        monkeypatch.setattr(rig.runners, "driver", driver)
+
+        async def sweep() -> None:
+            rig.dispatch.refresh()
+            rig.dispatch.kick(NOW)
+            await rig.finish_pass(job)
+
+        async def exercise() -> None:
+            try:
+                await sweep()
+                sid = (await rig.admit(job))["activation_id"]
+                host_args = {
+                    "activation_id": sid, "cwd": tmp_path, "session_dir": tmp_path / "pi-session",
+                    "journal_path": tmp_path / "lifecycle.jsonl", "control_socket": tmp_path / "control.sock",
+                    "events_socket": tmp_path / "events.sock", "start_idle": True, "credentials_path": credentials,
+                }
+                prompts = []
+
+                async def settle(error: str | None) -> None:
+                    await host._on_pi_event({"type": "agent_start"})
+                    await host._on_pi_event({
+                        "type": "message_end",
+                        "message": {"role": "assistant", "provider": "openai",
+                                    "stopReason": "error" if error else "stop", "errorMessage": error},
+                    })
+                    await host._on_pi_event({"type": "agent_settled"})
+
+                async def prompt(kind: str, **fields):
+                    assert kind == "prompt"
+                    prompts.append(fields["request_id"])
+                    if len(prompts) == 1:
+                        credentials.write_text('{"openai":')  # Corrupt at the retry's settlement.
+                    await settle("invalid_api_key")
+                    return {"success": True}
+
+                def open_runner() -> RunnerHost:
+                    runner = RunnerHost(**host_args)
+                    runner._phase = "running"
+                    runner.rpc = SimpleNamespace(process=SimpleNamespace(returncode=None), command=prompt)
+                    return runner
+
+                host = open_runner()
+                reload_sequence = None
+                owner_loop = asyncio.get_running_loop()
+
+                async def respond(request):
+                    nonlocal reload_sequence
+                    if reload_sequence is not None and request["operation"] == "summary":
+                        # Land an operator action while the watch awaits the driver's summary.
+                        rig.web.request_session_reload(job, sid, "test-reload", reload_sequence, {})
+                        reload_sequence = None
+                    reader = asyncio.StreamReader()
+                    reader.feed_data(json.dumps(request).encode() + b"\n")
+                    reader.feed_eof()
+                    data = bytearray()
+
+                    async def noop() -> None:
+                        pass
+
+                    writer = SimpleNamespace(write=data.extend, drain=noop, close=lambda: None, wait_closed=noop)
+                    await host._driver_client(reader, writer)
+                    return json.loads(data)
+
+                class InProcessDriver(DriverClient):
+                    async def _request(self, _path, request, **_kwargs):
+                        if asyncio.get_running_loop() is owner_loop:
+                            return await respond(request)
+                        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(respond(request), owner_loop))
+
+                client = clients[sid] = InProcessDriver(tmp_path / "unused-driver.sock")
+                await settle("invalid_api_key")
+                await sweep()
+                credentials.write_text('{"openai":{"key":"old"},"openrouter":{"key":"changed"}}')
+                await sweep()
+                assert prompts == []
+
+                credentials.write_text('{"openai":')  # A mid-write file is not a rotation.
+                await sweep()
+                assert prompts == []
+                rig.web.set_job_state(job, "paused")
+                credentials.write_text('{"openai":{"key":"new"}}')
+                original = host.driver_summary()
+                await sweep()
+                assert prompts == []
+                rig.web.set_job_state(job, "running")
+                await sweep()
+                assert len(prompts) == 1
+                # A lost ACK can be replayed from the journal; restoring the same
+                # credential after a bad read must not retry the next failure.
+                host = open_runner()
+                credentials.write_text('{"openai":{"key":"new"}}')
+                assert await client.retry_model_auth(
+                    original["settled_sequence"], original["auth_retry_fingerprint"],
+                ) == "accepted"
+                await sweep()
+                assert len(prompts) == 1
+
+                credentials.write_text('{"openai":{"key":"newer"}}')
+                reload_sequence = original["settled_sequence"]  # Stale after the first retry.
+                await sweep()
+                assert len(prompts) == 1  # The operator's request gets the sweep, even if stale.
+                assert "Another turn" in rig.web.q.session_reload(session_id=sid).error
+                await sweep()
+                assert len(prompts) == 2
+                for error in ("HTTP 503", None):
+                    await settle(error)
+                    credentials.write_text(json.dumps({"openai": {"key": str(error)}}))
+                    await sweep()
+                    assert len(prompts) == 2
+                if host._idle_timer:
+                    host._idle_timer.cancel()
+                credentials.unlink()
+                host = open_runner()
+                await settle("No API key found for openai")
+                await sweep()
+                assert len(prompts) == 2
+                credentials.write_text('{"openai":{"key":"created-after-failure"}}')
+                await sweep()
+                await sweep()
+                assert len(prompts) == 3
+            finally:
+                await rig.dispatch.close()
+
+        asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("state", ["done", "stopped", "archived"])

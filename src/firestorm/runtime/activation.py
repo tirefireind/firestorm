@@ -21,6 +21,7 @@ from firestorm.runtime.command_guard import validate as validate_command_guard
 from firestorm.runtime.handoff import PhaseHandoff, validate_handoff_tools
 from firestorm.runtime.journal import LIFECYCLE_LOG, last_complete_line, runner_journal_path
 from firestorm.runtime.paths import CANONICAL_WORKSPACE, driver_directory, valid_pi_session_id, worker_pi_transcript
+from firestorm.runtime.pi_credentials import auth_path
 from firestorm.runtime.pi_resources import HeadPiResources, stage_head_pi_resources
 from firestorm.runtime.pi_session_fork import fork_pi_session
 from firestorm.runtime.pidfd import open_pidfd, signal_pidfd
@@ -131,6 +132,7 @@ class ActivationManager:
         runner_command: Sequence[str],
         artifact_root: Path | None = None,
         workspace_root: Path | None = None,
+        credentials_path: Path | None = None,
     ) -> None:
         if not runner_command:
             raise ValueError("runner command must not be empty")
@@ -138,6 +140,8 @@ class ActivationManager:
         self.instance_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.runner_command = tuple(str(part) for part in runner_command)
         self.workspace_root = workspace_root.resolve() if workspace_root else None
+        # Bind through argv, not the environment of a possibly older tmux server.
+        self.credentials_path = auth_path(credentials_path)
         self.artifact_root = artifact_root or instance_root / "artifacts"
         self.artifact_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.tmux = TmuxSessionManager(state_root=instance_root / "tmux")
@@ -522,6 +526,8 @@ class ActivationManager:
             str(token_file),
             "--artifact-root",
             str(self.artifact_root.resolve()),
+            "--pi-credentials",
+            str(self.credentials_path),
             "--pi",
             pi,
             "--pi-arg=--no-extensions",

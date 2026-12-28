@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -39,6 +40,7 @@ from firestorm.runtime.control_sandbox import prepare_control_sandbox
 from firestorm.runtime.journal import EventJournal, runner_journal_path
 from firestorm.runtime.live_transcript import LIVE_BYTES, LIVE_FRAMES, LiveTranscript
 from firestorm.runtime.paths import control_cwd
+from firestorm.runtime.pi_credentials import ABSENT, CredentialCache, auth_path
 from firestorm.runtime.pi_resources import HeadPiResources, SkillBinding, head_pi_resources, stage_head_pi_resources
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.runner_client import DriverClient, RunnerClient, RunnerSuspended, RunnerUnsupported
@@ -136,6 +138,147 @@ def test_model_error_summary_survives_runner_journal_reopen_without_transcript(t
         assert RunnerHost(**options).driver_summary()["model_error"] is False
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("journal", ["events.jsonl", "lifecycle.jsonl"])
+@pytest.mark.parametrize(
+    ("error", "auth"),
+    [
+        ('OAuth refresh failed for openai (400): {"error": "invalid_grant"}', True),
+        ("HTTP 401 Unauthorized", True),
+        ("403", True),
+        ('provider response: {"statusCode": 403}', True),
+        ('{"error":{"code":403,"message":"Permission denied.","status":"PERMISSION_DENIED"}}', True),
+        ("invalid_api_key", True),
+        ("No API key found for openai", True),
+        ("HTTP 503: upstream authentication service unavailable", False),
+        ('{"error":{"code":503,"message":"Authentication service unavailable.","status":"UNAVAILABLE"}}', False),
+        ("The provider rejected batch (403 entries).", False),
+        ('{"error":{"message":"Expected 403 entries."},"count":403}', False),
+        ("Request timed out while checking credentials", False),
+        ("Context window overflow (401 tokens)", False),
+        ("Malformed response", False),
+    ],
+)
+def test_model_auth_metadata_replays_and_clears(tmp_path: Path, journal: str, error: str, auth: bool) -> None:
+    async def exercise() -> None:
+        credentials = tmp_path / "auth.json"
+        credentials.write_text('{"OpenAI": {"key": "secret-test-credential"}}')
+        options = {
+            "activation_id": "chat",
+            "cwd": tmp_path,
+            "session_dir": tmp_path / "pi-session",
+            "journal_path": tmp_path / journal,
+            "control_socket": tmp_path / "control.sock",
+            "events_socket": tmp_path / "events.sock",
+            "credentials_path": credentials,
+        }
+        host = RunnerHost(**options)
+        await host._on_pi_event({"type": "agent_start"})
+        await host._on_pi_event({
+            "type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error", "provider": " OpenAI ", "errorMessage": error,
+            },
+        })
+        assert host.driver_summary()["model_error_auth"] is auth
+        await host._on_pi_event({"type": "agent_settled"})
+        settled = host.journal.read_after(0)[-1]
+        assert (settled["model_error_provider"], settled["model_error_auth"]) == ("openai", auth)
+        assert "secret-test-credential" not in options["journal_path"].read_text()
+        recovered = RunnerHost(**options)
+        summary = recovered.driver_summary()
+        assert (summary["model_error_provider"], summary["model_error_auth"]) == ("openai", auth)
+        assert error not in summary.values()
+        credentials.write_text('{"OpenAI": {"key": "replacement-test-credential"}}')
+        recovered._phase = "running"
+        recovered._state["model"] = {"provider": "OpenAI"}
+        assert bool(recovered.driver_summary().get("auth_retry_fingerprint")) is auth
+        await recovered._on_pi_event({"type": "agent_start"})
+        summary = recovered.driver_summary()
+        assert summary["model_error_provider"] is None and not summary["model_error_auth"]
+        await recovered._on_pi_event({
+            "type": "message_end", "message": {"role": "assistant", "provider": "openai", "stopReason": "stop"},
+        })
+        await recovered._on_pi_event({"type": "agent_settled"})
+        summary = RunnerHost(**options).driver_summary()
+        assert summary["settled_model_error_sequence"] is None
+        assert summary["model_error_provider"] is None and not summary["model_error_auth"]
+
+    asyncio.run(exercise())
+
+
+def test_unreadable_first_auth_baseline_arms_on_first_valid_read(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        credentials = tmp_path / "auth.json"
+        credentials.write_text('{"openai":')
+        options = {
+            "activation_id": "chat", "cwd": tmp_path, "session_dir": tmp_path / "pi-session",
+            "journal_path": tmp_path / "lifecycle.jsonl", "control_socket": tmp_path / "control.sock",
+            "events_socket": tmp_path / "events.sock", "credentials_path": credentials,
+        }
+        host = RunnerHost(**options)
+        host._phase = "running"
+        await host._on_pi_event({"type": "agent_start"})
+        await host._on_pi_event({
+            "type": "message_end", "message": {
+                "role": "assistant", "provider": "openai", "stopReason": "error", "errorMessage": "invalid_api_key",
+            },
+        })
+        await host._on_pi_event({"type": "agent_settled"})
+        assert "auth_retry_fingerprint" not in host.driver_summary()
+
+        credentials.write_text('{"openai":{"key":"first-valid"}}')
+        assert "auth_retry_fingerprint" not in host.driver_summary()  # No evidence of rotation yet.
+        credentials.write_text('{"openai":{"key":"rotated"}}')
+        recovered = RunnerHost(**options)
+        recovered._phase = "running"
+        assert "auth_retry_fingerprint" in recovered.driver_summary()
+
+        # Reopening the same journal under a different launch binding cannot
+        # mistake switching files for a rotation within the configured cache.
+        other = tmp_path / "other" / "auth.json"
+        other.parent.mkdir()
+        other.write_text('{"openai":{"key":"different-cache"}}')
+        rebound = RunnerHost(**(options | {"credentials_path": other}))
+        rebound._phase = "running"
+        assert "auth_retry_fingerprint" not in rebound.driver_summary()
+        other.write_text('{"openai":{"key":"other-rotated"}}')
+        assert "auth_retry_fingerprint" in rebound.driver_summary()
+
+    asyncio.run(exercise())
+
+
+def test_credential_fingerprints_are_canonical_and_provider_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    assert auth_path() == tmp_path / ".pi/agent/auth.json"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    credentials = tmp_path / "auth.json"
+    assert auth_path() == credentials
+    cache = CredentialCache(credentials)
+    assert cache.fingerprint("openai") is None
+    assert cache.settlement_baseline("openai") == ABSENT
+    credentials.write_text("{}")
+    assert cache.fingerprint("openai") == ABSENT
+    credentials.write_text('{"openai":{"type":"api_key","key":"secret-one"},"openrouter":{"key":"secret-two"}}')
+    original = cache.fingerprint("openai")
+    assert re.fullmatch(r"[a-f0-9]{64}", original)
+    other = cache.fingerprint("openrouter")
+    credentials.write_text('{ "openrouter": {"key":"secret-three"}, "openai": {"key":"secret-one","type":"api_key"} }')
+    assert cache.fingerprint("openai") == original
+    assert cache.fingerprint("openrouter") != other
+    credentials.write_text('{"openai":')
+    assert cache.fingerprint("openai") is None
+    credentials.write_text('{"openai": {"key":"secret-four"}}')
+    rotated = cache.fingerprint("openai")
+    assert rotated not in {None, ABSENT, original}
+    assert cache.fingerprint("openrouter") == ABSENT
+    assert "secret-" not in repr(vars(cache))
+    credentials.unlink()
+    assert cache.fingerprint("openai") is None
+    assert cache.settlement_baseline("openai") == rotated
 
 
 @pytest.mark.parametrize("journal", ["events.jsonl", "lifecycle.jsonl"])
@@ -2749,6 +2892,68 @@ def test_control_pi_namespace_exposes_own_session_and_tattle_but_not_host_trees(
     (symlinked / "control-cwd").symlink_to(other_tree, target_is_directory=True)
     with pytest.raises(RuntimeError, match="working directory must not be a symlink"):
         prepare_control_sandbox(symlinked / "pi-session", str(FAKE_PI))
+
+
+@pytest.mark.parametrize("profile", ["existing", "missing", "blocked"])
+def test_warm_tmux_runner_uses_launch_bound_auth_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str,
+) -> None:
+    home = tmp_path / "home"
+    stale = home / ".pi/agent"
+    stale.mkdir(parents=True)
+    (stale / "auth.json").write_text('{"openai":{"key":"stale"}}')
+    custom = tmp_path / "profiles" / "custom cache"
+    if profile == "existing":
+        custom.mkdir(parents=True)
+        (custom / "auth.json").write_text('{"openai":{"key":"configured"}}')
+        (custom / "models.json").write_text("{}")
+        (custom / "unrelated.txt").write_text("hidden")
+    elif profile == "blocked":
+        custom.parent.mkdir()
+        custom.write_text("not a directory")
+    else:
+        assert not custom.parent.exists()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom))
+    manager = ActivationManager(instance_root=tmp_path / "fs", runner_command=["firestorm-runner"])
+    new_session = Mock(return_value=Mock(active_window=None))
+    # Exercise argv construction and quoting without launching a real tmux server.
+    manager.tmux.server = SimpleNamespace(sessions=SimpleNamespace(get=Mock(return_value=None)), new_session=new_session)
+    manager.launch(
+        activation_id="head", cwd=tmp_path, role="supervisor", task_ref="goal:sv-auth",
+        bazel_cache_dir=tmp_path / "bazel", pi=str(FAKE_PI),
+    )
+    pane = new_session.call_args.kwargs
+    warm_environment = {"PI_CODING_AGENT_DIR": str(stale)} | pane["environment"]
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", warm_environment["PI_CODING_AGENT_DIR"])
+    monkeypatch.setattr(control_sandbox.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    expected = CredentialCache(custom / "auth.json").fingerprint("openai")
+
+    async def inspect(host: RunnerHost) -> None:
+        assert host._credentials.fingerprint("openai") == expected
+        if profile == "blocked":
+            with pytest.raises(RuntimeError, match="cannot establish the shared Pi agent directory"):
+                host._pi_sandbox()
+            return
+        sandbox = host._pi_sandbox()
+        target = home / ".pi/agent"
+        mounts = list(zip(sandbox.prefix, sandbox.prefix[1:], sandbox.prefix[2:], strict=False))
+        assert ("--bind", str(custom), str(target)) in mounts  # File creation and replacement stay visible.
+        assert sandbox.env["PI_CODING_AGENT_DIR"] == str(target)
+        if profile == "existing":
+            assert ("--ro-bind", str(custom / "models.json"), str(target / "models.json")) in mounts
+            neutral = host.session_dir.parent / "empty-config.json"
+            assert ("--ro-bind", str(neutral), str(target / "unrelated.txt")) in mounts
+        else:
+            assert custom.stat().st_mode & 0o077 == 0
+            auth = custom / "auth.json"
+            assert not auth.exists()
+            auth.write_text('{"openai":{"key":"first-sign-in"}}')
+            assert host._credentials.fingerprint("openai") is not None
+
+    monkeypatch.setattr(runner_main, "run_host", inspect)
+    args = runner_main._parser().parse_args(shlex.split(pane["window_command"])[1:])
+    asyncio.run(runner_main._run(args))
 
 
 def test_control_sandbox_fails_closed_without_bubblewrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

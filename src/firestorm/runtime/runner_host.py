@@ -59,6 +59,7 @@ from firestorm.runtime.paths import (
     valid_pi_session_id,
     worker_pi_transcript,
 )
+from firestorm.runtime.pi_credentials import CredentialCache, auth_path
 from firestorm.runtime.pi_resources import valid_staged_extension
 from firestorm.runtime.pi_rpc import CommandExpired, PiRpcProcess
 from firestorm.runtime.pi_session_fork import fork_pi_session
@@ -119,7 +120,10 @@ _PI_LIFECYCLE_FIELDS = {
     "chat_model_changed": ("context_window",),
     "agent_start": ("causal_command_id",),
     "agent_end": ("willRetry",),
-    "agent_settled": ("aborted", "source", "model_error_sequence"),
+    "agent_settled": (
+        "aborted", "source", "model_error_sequence", "model_error_provider", "model_error_provider_key",
+        "model_error_auth", "auth_baseline", "auth_cache_path",
+    ),
     "turn_start": (),
     "turn_end": (),
     "tool_execution_start": ("toolCallId", "toolName"),
@@ -142,6 +146,53 @@ _PI_LIFECYCLE_FIELDS = {
     "rpc_error": ("error", "errorMessage"),
     "rpc_protocol_error": ("detail",),
 }
+_HTTP_STATUS = re.compile(
+    r'(?:^\s*(?:error:\s*)?|\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:[ _-]?code)?)[" :=]+|'
+    r"\b(?:failed|error|response)\s*\((?=[45]\d\d\)))([45]\d\d)\b",
+    re.IGNORECASE,
+)
+_AUTH_ERROR = re.compile(
+    r"\b(?:oauth refresh failed|invalid[_ -](?:grant|api[_ -]key)|"
+    r"unauthori[sz]ed|authentication|token (?:has )?expired|no api key|credentials?)\b",
+    re.IGNORECASE,
+)
+_NON_AUTH_ERROR = re.compile(
+    r"\b(?:time[ -]?out|timed out|context (?:window|length|overflow)|context_length_exceeded|"
+    r"malformed|invalid (?:json|response))\b",
+    re.IGNORECASE,
+)
+_AUTH_RETRY_PROMPT = (
+    "Firestorm detected updated Pi credentials after a model authentication failure. "
+    "Continue from the existing conversation and tool results; do not repeat work already completed."
+)
+
+
+def _is_model_auth_error(error: object) -> bool:
+    if not isinstance(error, str) or _NON_AUTH_ERROR.search(error):
+        return False
+    codes = {int(status) for status in _HTTP_STATUS.findall(error)}
+    # Some Pi adapters (such as Google) preserve the bare provider body rather
+    # than prepend an HTTP status. Read the envelope, not numbers in its prose.
+    if error.lstrip().startswith("{"):
+        with suppress(ValueError, RecursionError):
+            body = json.loads(error)
+            detail = body.get("error") if isinstance(body, dict) else None
+            if isinstance(detail, dict) and type(code := detail.get("code")) is int and 400 <= code < 600:
+                codes.add(code)
+    return not any(code >= 500 for code in codes) and (bool(codes & {401, 403}) or bool(_AUTH_ERROR.search(error)))
+
+
+def _provider_key(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name := value.strip()):
+        return name
+    return None
+
+
+def _auth_retry_id(settled: int, fingerprint: str) -> str:
+    # Each activation owns its own journal and therefore its own command IDs.
+    return f"retry-model-auth:{settled}:{fingerprint[:16]}"
+
+
 # Pi emits message_end before appending it. turn_end occurs after the assistant
 # and tool results have been appended; agent_settled also covers retries and
 # the context entries that Pi can flush after turn_end.
@@ -425,7 +476,11 @@ class RunnerHost:
         min_compaction_tokens: int = MIN_COMPACTION_TOKENS,
         compact_at_tokens: int | None = None,
         review_report_contract: str | None = None,
+        credentials_path: Path | None = None,
     ) -> None:
+        self._credentials = CredentialCache(auth_path(credentials_path))
+        self._auth_provider: str | None = None
+        self._auth_baseline: str | None = None
         self.activation_id = activation_id
         self.cwd = cwd
         self.session_dir = session_dir
@@ -608,6 +663,8 @@ class RunnerHost:
             "last_event_at": None,
             "last_model_response_at": None,
             "model_error": False,
+            "model_error_provider": None,
+            "model_error_auth": False,
             "model_error_sequence": None,
             "settled_model_error_sequence": None,
             "settled_aborted": False,
@@ -692,10 +749,12 @@ class RunnerHost:
                 if event.get("phase_handoff_target"):
                     handoff_target = event.get("pi", {}).get("sessionId")
             elif kind == "phase_handoff_started":
+                self._clear_model_error()
                 handoff_started = True
                 if latest_path is not None:
                     native[latest_path]["end_offset"] = event.get("transcript_end_offset")
             elif kind == "agent_start":
+                self._clear_model_error()
                 self._recovered_unsettled_turn = True
             if kind == "activation_prompt" and event.get("command_id") == f"initial:{self.activation_id}":
                 self._activation_started_at = datetime.fromisoformat(event["recorded_at"])
@@ -706,7 +765,7 @@ class RunnerHost:
             ):
                 self._accumulate_usage(event["message"])
                 self._summary["last_model_response_at"] = event["recorded_at"]
-                self._summary["model_error"] = event["message"].get("stopReason") == "error"
+                self._observe_model_response(event["message"])
                 self._summary["model_error_sequence"] = event["sequence"] if self._summary["model_error"] else None
             elif kind == "budget_limit_reached":
                 self._summary["budget"].update(
@@ -722,16 +781,23 @@ class RunnerHost:
                 self._summary["outcome"] = None
             elif kind == "agent_settled":
                 self._recovered_unsettled_turn = False
-                self._summary["settled_model_error_sequence"] = self._model_error_at_settlement(event)
+                self._settle_model_error(event, replay=True)
                 self._summary["settled_aborted"] = bool(event.get("aborted"))
                 self._last_settled_sequence = event["sequence"]
                 self._summary["agent_phase"] = "settled"
+            elif (
+                kind == "auth_baseline_observed"
+                and event["settled_sequence"] == self._last_settled_sequence
+                and self._summary["settled_model_error_sequence"] is not None
+            ):
+                self._restore_auth_baseline(event)
             elif kind == "runner_stop_requested":
                 self._stop_command_id = event["command_id"]
             elif kind == "runner_interrupt_requested":
                 self._interrupt = {"command_id": event["command_id"], "outcome": event["outcome"], "state": "uncertain"}
             elif kind == "runner_interrupt_confirmed" and self._interrupt:
                 self._interrupt["state"] = "confirmed"
+                self._clear_model_error()
                 self._summary["outcome"] = self._interrupt["outcome"]
                 self._summary["agent_phase"] = "settled"
                 self._last_settled_sequence = event["sequence"]
@@ -986,6 +1052,7 @@ class RunnerHost:
             ledger_home=self.ledger_home,
             cache_root=self.cache_root,
             local_only=self.local_only,
+            credentials_dir=self._credentials.path.parent,
             **(
                 {"canonical_workspace": self.canonical_workspace, "activation_cache_dir": self.activation_cache_dir}
                 if self.canonical_workspace or readonly
@@ -1098,7 +1165,7 @@ class RunnerHost:
             base_env = {**self.credential_env, **sandbox.env}
         elif self.unsandboxed:
             # Keep the runner's host environment and its activation-specific credentials.
-            base_env = {**os.environ, **self.credential_env}
+            base_env = {**os.environ, **self.credential_env, "PI_CODING_AGENT_DIR": str(self._credentials.path.parent)}
             if self.ledger_home is not None:
                 base_env["TATTLE_HOME"] = str(self.ledger_home.resolve())
         env = self.pi_environment()
@@ -1209,6 +1276,7 @@ class RunnerHost:
 
     def driver_summary(self) -> dict[str, Any]:
         """Return only bounded operational fields; transcript text never enters this view."""
+        fingerprint = self._auth_retry_fingerprint()
         result = dict(self._summary)
         result["usage"] = dict(self._summary["usage"])
         result["last_sequence"] = self.journal.sequence
@@ -1229,6 +1297,8 @@ class RunnerHost:
         result["activation_started"] = self.start_idle or self._activation_started_at is not None
         result["start_idle"] = self.start_idle
         result["settled_sequence"] = self._last_settled_sequence
+        if fingerprint and _auth_retry_id(self._last_settled_sequence, fingerprint) not in self._commands:
+            result["auth_retry_fingerprint"] = fingerprint
         result["initial_status"] = "accepted" if self.start_idle and self._phase == "running" else self._initial_status()
         if self.journal.compact and self._transcript_path is not None:
             with suppress(OSError):
@@ -1298,13 +1368,95 @@ class RunnerHost:
             )
         )
 
-    def _model_error_at_settlement(self, event: dict[str, Any]) -> int | None:
-        # Pi's agent_settled is a quiescence fence, not an outcome. It follows
-        # Pi's own retries, so only the last assistant response in this run counts.
+    def _clear_model_error(self) -> None:
+        self._summary.update(
+            model_error=False, model_error_sequence=None, settled_model_error_sequence=None,
+            model_error_provider=None, model_error_auth=False,
+        )
+        self._auth_provider = None
+        self._auth_baseline = None
+
+    def _observe_model_response(self, message: dict[str, Any]) -> None:
+        self._clear_model_error()
+        if message.get("stopReason") == "error":
+            error = message.get("errorMessage")
+            self._auth_provider = provider = _provider_key(message.get("provider"))
+            self._summary.update(
+                model_error=True,
+                model_error_provider=provider.lower() if provider else None,
+                model_error_auth=_is_model_auth_error(error),
+            )
+
+    def _settle_model_error(self, event: dict[str, Any], *, replay: bool = False) -> None:
+        # Pi may retry before settling. Only the final response in this run counts.
         sequence = self._summary["model_error_sequence"]
-        if not event.get("aborted") and sequence is not None and sequence > self._last_settled_sequence:
-            return sequence
-        return None
+        if event.get("aborted") or sequence is None or sequence <= self._last_settled_sequence:
+            self._clear_model_error()
+            return
+        self._summary["settled_model_error_sequence"] = sequence
+        if replay:
+            # Compact journals don't retain the original provider response.
+            # Older settlements without a classification never auto-retry.
+            self._auth_provider = _provider_key(event.get("model_error_provider_key", event.get("model_error_provider")))
+            self._summary["model_error_provider"] = self._auth_provider.lower() if self._auth_provider else None
+            self._summary["model_error_auth"] = event.get("model_error_auth") is True
+            self._restore_auth_baseline(event)
+            return
+        provider = self._auth_provider
+        auth = self._summary["model_error_auth"]
+        event.update(
+            model_error_sequence=sequence, model_error_provider=self._summary["model_error_provider"],
+            model_error_provider_key=provider, model_error_auth=auth,
+        )
+        if auth and provider and self.profile.lifecycle == "conversation":
+            self._auth_baseline = self._credentials.settlement_baseline(provider)
+            event.update(auth_baseline=self._auth_baseline, auth_cache_path=str(self._credentials.path))
+
+    def _restore_auth_baseline(self, event: dict[str, Any]) -> None:
+        # A restarted activation may have a different launch-bound cache.
+        # Digests from the old directory cannot prove a rotation in the new one.
+        if event.get("auth_cache_path") == str(self._credentials.path):
+            self._auth_baseline = event.get("auth_baseline")
+
+    def _auth_retry_fingerprint(self) -> str | None:
+        provider = self._auth_provider
+        current_provider = (self._state.get("model") or {}).get("provider")
+        if (
+            self.profile.lifecycle != "conversation"
+            or self._phase != "running"
+            or self._summary["agent_phase"] != "settled"
+            or self._summary["settled_model_error_sequence"] is None
+            or not self._summary["model_error_auth"]
+            or not provider
+            or (current_provider is not None and provider != _provider_key(current_provider))
+            or self._state.get("isStreaming")
+            or self._state.get("isCompacting")
+            or self._compaction_task
+            or self._compaction_shutdown
+            or self._model_switching
+            or self._stop_command_id
+            or self._interrupt
+            or self._pending_causal_command
+            or self._active_tools
+            or self._has_unsettled_input()
+        ):
+            return None
+        current = self._credentials.fingerprint(provider)
+        if self._auth_baseline is None:
+            if current is not None:
+                # No trustworthy pre-failure observation. The first valid read
+                # only arms this settlement. Persist it so reopening can't miss
+                # the next rotation by treating it as the first read again.
+                self.journal.append(
+                    {
+                        "type": "auth_baseline_observed", "settled_sequence": self._last_settled_sequence,
+                        "auth_cache_path": str(self._credentials.path), "auth_baseline": current,
+                    },
+                    durable=True,
+                )
+                self._auth_baseline = current
+            return None
+        return current if current and current != self._auth_baseline else None
 
     def _automatic_compaction_enabled(self) -> bool:
         # The bound lifecycle, not whether Pi opened a saved transcript, tells
@@ -1579,14 +1731,8 @@ class RunnerHost:
         self._live_activity = None
         self._pending_native_anchor = self._first_output_at = None
         self._transcript_path = None
-        self._summary.update(
-            model_error=False,
-            model_error_sequence=None,
-            settled_model_error_sequence=None,
-            settled_aborted=False,
-            context_percent=None,
-            session_tokens=None,
-        )
+        self._clear_model_error()
+        self._summary.update(settled_aborted=False, context_percent=None, session_tokens=None)
         forked_id = None
         if failure is None:
             try:
@@ -1852,16 +1998,14 @@ class RunnerHost:
         if event_type in CLEAR_FIRST_OUTPUT_EVENTS:
             self._first_output_at = None
         if event_type == "agent_start":
+            self._clear_model_error()
             self._summary["agent_phase"] = "running"
             event["causal_command_id"] = self._pending_causal_command
             self._pending_causal_command = None
         elif event_type == "agent_settled":
             self._summary["agent_phase"] = "settled"
-            failed_at = self._model_error_at_settlement(event)
-            self._summary["settled_model_error_sequence"] = failed_at
+            self._settle_model_error(event)
             self._summary["settled_aborted"] = bool(event.get("aborted"))
-            if failed_at is not None:
-                event["model_error_sequence"] = failed_at
             # Pi's queues are not drained by settling: an aborted turn (a cancelled tool) can settle with steering
             # still held. Only Pi's own queue_update (a dequeue, or clear_queue) lets a held send go.
         elif event_type == "queue_update":
@@ -1882,7 +2026,7 @@ class RunnerHost:
             self._summary["last_model_response_at"] = now
             self._accumulate_usage(event["message"])
             stop_reason = event["message"].get("stopReason")
-            self._summary["model_error"] = stop_reason == "error"
+            self._observe_model_response(event["message"])
             if self._phase1:
                 self._phase1_model_failure = (
                     f"phase1_model_{stop_reason}" if stop_reason in ("error", "length", "aborted") else None
@@ -2323,7 +2467,8 @@ class RunnerHost:
         return {"chat_model": pi_chat_model(self._state), "compact_at_tokens": self.compact_at_tokens}
 
     async def send_message(
-        self, request: dict[str, Any], *, source: str = "owner", pi_slash: bool = False
+        self, request: dict[str, Any], *, source: str = "owner", pi_slash: bool = False,
+        auth_retry: tuple[int, str] | None = None,
     ) -> dict[str, Any]:
         if self._handoff_task is not None and source == "driver" and self._phase1_opening is None:
             await asyncio.shield(self._handoff_task)
@@ -2468,6 +2613,9 @@ class RunnerHost:
         if self._pending_causal_command is not None or (separate_turn and streaming):
             # These inputs have their own causal roots, not the in-flight turn's root.
             raise RuntimeError("runner is busy; retry causal input when settled")
+
+        if auth_retry is not None and auth_retry != (self._last_settled_sequence, self._auth_retry_fingerprint()):
+            return {"command_id": command_id, "status": "failure_changed"}
 
         intent = self.journal.append(
             {"type": "command_intent", "command_id": command_id, "payload_hash": payload_hash}, durable=True
@@ -2653,6 +2801,7 @@ class RunnerHost:
             {"type": "runner_interrupt_confirmed", "command_id": command_id, "outcome": outcome}, durable=True
         )
         self._interrupt["state"] = "confirmed"
+        self._clear_model_error()
         self._summary["outcome"] = outcome
         self._summary["agent_phase"] = "settled"
         self._last_settled_sequence = record["sequence"]
@@ -2816,6 +2965,20 @@ class RunnerHost:
                         **({"attachments": request["attachments"]} if request.get("attachments") else {}),
                     },
                     source="driver",
+                )
+                await self._line(writer, {"ok": True, **result})
+            elif request.get("operation") == "retry_model_auth":
+                settled, fingerprint = request.get("settled_sequence"), request.get("fingerprint")
+                if (
+                    type(settled) is not int or settled <= 0
+                    or not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint)
+                ):
+                    raise ValueError("auth recovery requires a settlement and credential fingerprint")
+                # Commands are scoped to this activation's journal. An accepted or
+                # uncertain intent survives socket loss and runner restart.
+                result = await self.send_message(
+                    {"command_id": _auth_retry_id(settled, fingerprint), "message": _AUTH_RETRY_PROMPT},
+                    auth_retry=(settled, fingerprint),
                 )
                 await self._line(writer, {"ok": True, **result})
             elif request.get("operation") == "compact_detached":

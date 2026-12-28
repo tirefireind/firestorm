@@ -125,6 +125,15 @@ class DriverClient:
             raise RuntimeError(result.get("error", "runner rejected activation start"))
         return result
 
+    async def retry_model_auth(self, settled_sequence: int, fingerprint: str) -> str:
+        result = await self._request(
+            self.driver_socket,
+            {"operation": "retry_model_auth", "settled_sequence": settled_sequence, "fingerprint": fingerprint},
+        )
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "runner rejected auth recovery"))
+        return result["status"]
+
     async def initial_status(self) -> dict[str, Any]:
         """Read only the initial command disposition from the bounded driver socket."""
         result = await self._request(self.driver_socket, {"operation": "initial_status"})

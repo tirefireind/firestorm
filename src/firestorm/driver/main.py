@@ -27,6 +27,7 @@ from firestorm.driver.scheduler import DispatchStore
 from firestorm.driver.watches import WatchDispatch, make_worker_service, needs_watch, source_jobs, sweep
 from firestorm.mailbox_host import MailboxHost
 from firestorm.runtime.activation import ActivationManager
+from firestorm.runtime.pi_credentials import auth_path
 from firestorm.store import Store
 from firestorm.watch.cases import record_queue
 from firestorm.watch.config import TRACKER_BY_KIND
@@ -83,11 +84,14 @@ def _wake_version(wake_file: Path) -> int:
         return 0
 
 
-async def _sleep_or_wake(wake_file: Path, interval: float, before: int, ready: asyncio.Event) -> None:
+async def _sleep_or_wake(
+    wake_file: Path, interval: float, before: int, ready: asyncio.Event,
+    credentials_changed: Callable[[], bool] = lambda: False,
+) -> None:
     """Honor signals during the preceding tick as well as while sleeping."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + interval
-    while not ready.is_set() and _wake_version(wake_file) == before:
+    while not ready.is_set() and _wake_version(wake_file) == before and not credentials_changed():
         remaining = deadline - loop.time()
         if remaining <= 0:
             return
@@ -168,12 +172,14 @@ async def _run(args: argparse.Namespace) -> int:
         store = DispatchStore(instance_root / "dispatch.sqlite3", migrate=migrate)
         web_store = Store(web_state, seed_demo=False, migrate=migrate)
         runner_bin = os.environ.get("FIRESTORM_RUNNER_BIN")
+        credentials_path = auth_path()
         make_manager = partial(
             ActivationManager,
             instance_root=instance_root,
             runner_command=[runner_bin] if runner_bin else ["bazel", "run", "//projects/firestorm:runner", "--"],
             artifact_root=web_store.artifact_root,
             workspace_root=repo_root,
+            credentials_path=credentials_path,
         )
         manager = make_manager()
         timers = TimerService(store.db, instance_root)
@@ -210,6 +216,7 @@ async def _run(args: argparse.Namespace) -> int:
                     make_worker_service, instance_root=instance_root, web_state=web_state, make_manager=make_manager
                 ),
                 wake=wake,
+                credentials_path=credentials_path,
             )
         )
         advisor = Advisor(web_store)
@@ -356,7 +363,8 @@ async def _run(args: argparse.Namespace) -> int:
                             return 1
                 if args.once:
                     return 0
-                await _sleep_or_wake(wake_file, args.interval, wake_version, ready)
+                assert watches is not None
+                await _sleep_or_wake(wake_file, args.interval, wake_version, ready, watches.credentials_changed)
         finally:
             if not args.once:
                 stop_maintenance.set()

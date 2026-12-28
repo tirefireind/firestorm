@@ -27,6 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--artifact-root", type=Path)
     parser.add_argument("--activation-token-file", required=True, type=Path)
     parser.add_argument("--pi", default="pi", dest="executable")
+    parser.add_argument("--pi-credentials", type=Path, help="absolute path to the host Pi auth.json cache")
     parser.add_argument("--pi-arg", action="append", default=[])
     parser.add_argument("--head-extension", action="append", type=Path, default=[])
     parser.add_argument("--resume-pi-session-id", help="open the exact saved Pi transcript in --session-dir")
@@ -110,6 +111,7 @@ async def _run(args: argparse.Namespace) -> None:
         artifact_root=args.artifact_root,
         activation_token_file=args.activation_token_file,
         executable=args.executable,
+        credentials_path=args.pi_credentials,
         extra_args=extra_args,
         head_extensions=tuple(args.head_extension),
         resume_pi_session_id=args.resume_pi_session_id,

@@ -16,6 +16,7 @@ from threading import Thread
 from typing import Any
 
 from firestorm.driver.scheduler import DispatchStore
+from firestorm.runtime.pi_credentials import Stamp, auth_path, credential_stamp
 from firestorm.store import Store, dispatched
 from firestorm.storms import ARCHIVED, DONE, HELD, STOPPED
 from firestorm.watch.audit import SLOT
@@ -365,6 +366,7 @@ class WatchDispatch:
         make_service: Callable[[str, Scheduler, ExitStack], WatchService],
         *,
         wake: Callable[[], None] | None = None,
+        credentials_path: Path | None = None,
     ) -> None:
         self.web, self.dispatch, self.scheduler = web, dispatch, scheduler
         self.make_service = make_service
@@ -375,11 +377,18 @@ class WatchDispatch:
         self.retiring: dict[asyncio.Task[None], str] = {}
         self.jobs: dict[str, Any] = {}
         self.admitted: list[dict[str, Any]] = []
+        self.auth_file = auth_path(credentials_path)
+        self._auth_stamp: Stamp = None
         # A finished case may still hold resources if dispatch crashed before
         # reaping it. Live console sessions are handled by needs_watch().
         self.recovering = {row.watch_id for row in dispatch.watches.q.watches_needing_recovery().fetchall()}
 
+    def credentials_changed(self) -> bool:
+        """Wake the normal watch sweep without treating auth changes as source work."""
+        return credential_stamp(self.auth_file) != self._auth_stamp
+
     def refresh(self) -> None:
+        self._auth_stamp = credential_stamp(self.auth_file)
         for task in list(self.retiring):
             if task.done():
                 task.result()

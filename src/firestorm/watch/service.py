@@ -1860,9 +1860,6 @@ class WatchService:
             session = self.web_store.console_session(sid) if is_head else None
             # Promotion can remove the conversation while its head is still parking.
             parking = bool(session and session["status"] in {"hibernating", "hibernated"})
-            reload = self.web_store.q.session_reload(session_id=sid) if session else None
-            if reload and (reload.successor_id or (reload.error and not reload.checkpoint)):
-                reload = None
             if parking and self._finish_hibernation(sid, now):
                 finished.append({"activation_id": sid, "state": "hibernated"})
                 continue
@@ -1880,6 +1877,11 @@ class WatchService:
             if answer := self.work.result(sid):
                 finished.append(await self.work.deliver(case, answer, now))
                 continue
+            # Like a finish handback, /reload can arrive during the summary RPC
+            # and takes precedence over automatic auth recovery.
+            reload = self.web_store.q.session_reload(session_id=sid) if session else None
+            if reload and (reload.successor_id or (reload.error and not reload.checkpoint)):
+                reload = None
             if summary is None:
                 if reload and not parking:
                     self.web_store.reject_session_reload(sid, "The runner is no longer available")
@@ -1966,13 +1968,15 @@ class WatchService:
             if summary["budget"]["state"] != "within":
                 finished.append(await self.work.abandoned(case, now, f"activation budget reached without {owed}"))
             elif is_head:
+                if failed_turn:
+                    await self._retry_head_auth(sid, summary, socket, detached=detached_head)
                 if detached_head and session and not _never_started(summary):
                     initial_status = summary.get("initial_status", "accepted")
                     if initial_status in {"accepted", "uncertain"}:
                         self.web_store.resume_conversation_delivery(self.job_id, sid)
                     if initial_status == "accepted":
                         await self._hibernate_if_idle(case, summary, socket, now)
-                continue  # Settled is waiting: a head is woken by what it is told, never nudged.
+                continue  # No ordinary continuation nudges for heads.
             else:
                 sequence, queued = self._continuations(sid, summary)
                 if not sequence:
@@ -1988,6 +1992,29 @@ class WatchService:
                 else:
                     self.web_store.queue_continuation(case.activation_id, sequence)
         return finished
+
+    async def _retry_head_auth(self, sid: str, summary: dict[str, Any], socket: Path, *, detached: bool) -> None:
+        # Missing metadata means an older runner or no provable provider rotation.
+        fingerprint = summary.get("auth_retry_fingerprint")
+        sequence = summary.get("settled_sequence")
+        if (
+            not fingerprint
+            or summary.get("model_error_auth") is not True
+            or summary.get("phase") != "running"
+            or summary.get("execution_suspended")
+            or type(sequence) is not int
+            or (self.web_store.job(self.job_id) or {}).get("state") != "running"
+        ):
+            return
+        session = self.web_store.console_session(sid)
+        if not session or session["status"] != "running":
+            return
+        if detached and self.web_store.conversation_finish_request(self.job_id, sid, parked=False):
+            return  # An eligible finish handback takes precedence over recovery.
+        try:
+            await asyncio.wait_for(self.driver(socket).retry_model_auth(sequence, fingerprint), timeout=5)
+        except (OSError, RuntimeError, TimeoutError):
+            pass  # If the response was lost, the runner's journal still fences this command.
 
     def refresh_conversation_branch(self, branch: str) -> None:
         config = self.config
