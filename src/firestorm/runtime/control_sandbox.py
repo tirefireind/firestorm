@@ -93,6 +93,32 @@ def _git_directory(worktree: Path, arg: str) -> Path:
     return path.resolve()
 
 
+def _linked_worktree_head(worktree: Path) -> Path | None:
+    """Find a registered linked worktree's HEAD without following Git metadata symlinks."""
+    gitfile = worktree / ".git"
+    try:
+        if not stat.S_ISREG(gitfile.lstat().st_mode):
+            return None
+        marker, _, pointer = gitfile.read_bytes().rstrip(b"\r\n").partition(b": ")
+        if marker != b"gitdir" or not pointer:
+            return None
+        private = worktree / os.fsdecode(pointer)
+        if any(path.is_symlink() for path in (private, *private.parents)):
+            return None
+        private = private.resolve(strict=True)
+        if private.parent.name != "worktrees":
+            return None
+        backlink = private / "gitdir"
+        if not stat.S_ISREG(backlink.lstat().st_mode):
+            return None
+        if Path(os.path.abspath(private / os.fsdecode(backlink.read_bytes().rstrip(b"\r\n")))) != gitfile:
+            return None
+        head = private / "HEAD"
+        return head if stat.S_ISREG(head.lstat().st_mode) else None
+    except (OSError, ValueError):
+        return None
+
+
 def _overlap(path: Path, other: Path) -> bool:
     return path.is_relative_to(other) or other.is_relative_to(path)
 
@@ -227,6 +253,7 @@ def prepare_control_sandbox(
         mounts.append((PHASE_HANDOFF_EXTENSION, PHASE_HANDOFF_EXTENSION, "--ro-bind"))
     if snapshot is not None:
         mounts.append((snapshot, destination, "--ro-bind"))
+    linked_head = None
     if readable_worktree is not None:
         if isolated_worktree and readable_worktree.is_symlink():
             raise RuntimeError("isolated worktree must not be a symlink")
@@ -235,6 +262,8 @@ def prepare_control_sandbox(
             raise RuntimeError("read-only worktree is unavailable")
         if not canonical_workspace:
             mounts.append((readable_worktree, readable_worktree, "--ro-bind"))
+            if not isolated_worktree:
+                linked_head = _linked_worktree_head(readable_worktree)
     if writable_worktree is None and not canonical_workspace:
         # A reading role's own paths beyond its worktree; a writing role's are checked below,
         # against the worktree and Git store it may write.
@@ -349,10 +378,6 @@ def prepare_control_sandbox(
     resolver = Path("/etc/resolv.conf").resolve()
     if resolver.is_relative_to("/run") and resolver.is_file():
         mounts.append((resolver.parent, resolver.parent, "--ro-bind"))
-    parents = {parent for _src, target, _kind in mounts for parent in target.parents if parent != Path("/")}
-    parents.add(tank_config if isolated_worktree else config)
-    cache = home / ".cache"
-    parents.add(cache)
     args = [
         bwrap,
         "--die-with-parent",
@@ -415,6 +440,17 @@ def prepare_control_sandbox(
                 raise ValueError("canonical workspace overlaps another sandbox mount")
         if any(_overlap(readable_worktree, path) or _overlap(common, path) for path in populated):
             raise ValueError("canonical workspace or Git store overlaps a system mount")
+    if linked_head is not None:
+        # HEAD lives at <common>/worktrees/<slot>/HEAD. Only that file may
+        # enter the namespace; the parent directories below are empty scaffolding.
+        store = linked_head.parents[2]
+        if any(_overlap(store, path) for path in populated) or any(
+            _overlap(store, source) or _overlap(store, target) for source, target, _kind in mounts
+        ):
+            raise ValueError("linked worktree Git storage overlaps another sandbox mount")
+        mounts.append((linked_head, linked_head, "--ro-bind"))
+    parents = {parent for _src, target, _kind in mounts for parent in target.parents if parent != Path("/")}
+    parents.update((tank_config if isolated_worktree else config, home / ".cache"))
     for parent in sorted(parents, key=lambda path: (len(path.parts), str(path))):
         if parent not in covered and not any(parent.is_relative_to(root) for root in populated):
             args.extend(("--dir", str(parent)))

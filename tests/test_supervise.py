@@ -45,7 +45,7 @@ from firestorm.watch.config import TEXT_ONLY_MODE, AssignmentAllocation
 from firestorm.watch.lifecycle import collect_worktrees
 from firestorm.watch.scheduler import Scheduler
 from firestorm.watch.service import WatchService
-from firestorm.watch.supervise import approved_at_head
+from firestorm.watch.supervise import Supervising, approved_at_head
 from firestorm.watch.web import watch_routes
 
 GOAL = 'Build me a "working" branch.\nThe ledgers are the measure.\tFinish at zero.'
@@ -4190,8 +4190,29 @@ def _plan(tmp_path: Path, *lines: dict) -> None:
     )
 
 
-def test_spare_capacity_searches_the_highest_uncovered_ready_item_with_a_worker_running(tmp_path: Path, monkeypatch):
-    rig = Rig(tmp_path)
+@pytest.fixture
+def aliased_checkout_rig(tmp_path: Path) -> Rig:
+    # Slots can inherit the dispatcher's short instance-root alias.
+    instance = tmp_path / "instance"
+    instance.mkdir()
+    short = tmp_path / "fs"
+    short.symlink_to(instance, target_is_directory=True)
+    rig = Rig(instance)
+    rig.checkout = FakeCheckout(rig.forgejo, short)
+    return rig
+
+
+def test_prime_prompt_names_the_mounted_checkout(aliased_checkout_rig, monkeypatch):
+    rig = aliased_checkout_rig
+    checkout = rig.checkout.root / "head"
+    monkeypatch.setattr(Supervising, "_head_worktree", lambda *_args, **_kwargs: checkout)
+    activation = rig.start()
+    assert rig.runners.launched[-1]["cwd"] == checkout
+    assert f"{checkout.resolve()} is a checkout of trunk" in rig.runners.prompts[activation]
+
+
+def test_spare_capacity_searches_the_highest_uncovered_ready_item_with_a_worker_running(aliased_checkout_rig, monkeypatch):
+    rig = aliased_checkout_rig
     head = rig.start()
     work = rig.service.work
     rig.forgejo.branches[WORKING] = TRUNK
@@ -4211,6 +4232,14 @@ def test_spare_capacity_searches_the_highest_uncovered_ready_item_with_a_worker_
     rig.tick(620)
     [search] = [launch for launch in rig.runners.launched if launch["role"] == "search"]
     assert search["task_ref"].startswith("spare-search:dependencies@")
+    preamble, payload = rig.runners.prompts[search["activation_id"]].split("\n\n", 1)
+    dossier = json.loads(payload)
+    assert "checkout" in preamble
+    slot, commit = rig.checkout.prepared[-1]
+    assert commit == TRUNK
+    assert search["cwd"] == rig.checkout.slot(slot)
+    assert dossier["checkout"] == str(rig.checkout.slot(slot).resolve())
+    assert (dossier["ref"], dossier["head"]) == (WORKING, TRUNK)
     assert search["forge_file"] is None and search["readable_paths"] == ()
     assert any(launch["role"] == "mender" for launch in rig.runners.launched)
 
@@ -4287,8 +4316,8 @@ def test_requested_scout_and_spare_search_share_the_same_slot_limit(tmp_path: Pa
     assert search["cwd"] == spare["cwd"]
 
 
-def test_scout_answers_on_wake_from_a_pinned_read_only_checkout(tmp_path: Path):
-    rig = Rig(tmp_path)
+def test_scout_answers_on_wake_from_a_pinned_read_only_checkout(aliased_checkout_rig):
+    rig = aliased_checkout_rig
     head = rig.start()
     work = rig.service.work
     commit = sha(42)
@@ -4306,7 +4335,17 @@ def test_scout_answers_on_wake_from_a_pinned_read_only_checkout(tmp_path: Path):
     assert not any(key in scout for key in ("ledger_home", "actions_manifest"))
     assert scout["model_config"]["budget"]["max_elapsed_seconds"] <= 240
     assert not rig.dispatch.watches.assignment_occupancy(work.config.id).by_bucket["implementer"]
-    assert question in rig.runners.prompts[sid] and "src/parser.py" in rig.runners.prompts[sid]
+    preamble, payload = rig.runners.prompts[sid].split("\n\n", 1)
+    assert "relative to `checkout`" in preamble
+    assert json.loads(payload) == {
+        "question": question,
+        "paths": ["src/parser.py", "tests"],
+        "item": "offsets",
+        "ref": WORKING,
+        "head": commit,
+        "checkout": str(rig.checkout.slot(0).resolve()),
+    }
+    assert scout["cwd"] == rig.checkout.slot(0)
     assert not rig.web.continuation_commands(sid)
 
     # A dispatcher restart must neither lose the question nor start another runner.

@@ -312,6 +312,42 @@ assert os.statvfs(drm).f_flag & os.ST_RDONLY
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="requires bubblewrap")
+def test_host_readonly_control_reads_exact_linked_head_in_bwrap(tmp_path, forge, monkeypatch):
+    probe = subprocess.run(
+        ["bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--", "/usr/bin/true"], capture_output=True, check=False
+    )
+    if probe.returncode:
+        pytest.skip("bubblewrap namespaces unavailable")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    instance = tmp_path / "instance"
+    instance.mkdir()
+    short = tmp_path / "fs"
+    short.symlink_to(instance, target_is_directory=True)
+    checkout = ReviewCheckout(short / "watch", str(forge))
+    commit = checkout.fetch_tracked("trunk")
+    slot = checkout.prepare_slot(0, commit)
+    session = short / "activation/pi-session"
+    sandbox = prepare_control_sandbox(session, str(FAKE_PI), readable_worktree=slot)
+    observed = subprocess.check_output(
+        [
+            *sandbox.prefix,
+            "/usr/bin/sh",
+            "-ec",
+            'test -f "$1/source.txt"; test ! -e "$3/source.txt"; '
+            'read -r marker private < "$1/.git"; test "$marker" = gitdir:; '
+            'test ! -e "$private/gitdir"; test ! -e "$2/objects"; test ! -e "$2/refs"; cat "$private/HEAD"',
+            "sh",
+            str(slot.resolve()),
+            str(checkout.repo.resolve()),
+            str(slot),
+        ],
+        env=sandbox.env,
+        text=True,
+    )
+    assert observed == commit + "\n"
+
+
 def test_checkout_pins_the_three_commits_and_reuses_a_slot_without_losing_its_build_outputs(
     tmp_path: Path, forge: Path
 ) -> None:

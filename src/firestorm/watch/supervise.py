@@ -3295,7 +3295,7 @@ class Supervising:
             forge_url=config.forgejo_url,
             trusted_ref=config.trusted_ref,
             trusted_sha=trunk_sha,
-            checkout=str(worktree),
+            checkout=str(worktree.resolve()),
             readable=[str(path) for path in config.readable_paths],
             branch_prefix=config.policy.branch_prefix,
             login=config.login,

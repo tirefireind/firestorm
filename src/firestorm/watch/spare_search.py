@@ -33,6 +33,11 @@ _TOKEN, _PULL, _RECEIPT = (
     re.compile(r"\bSpare search (sr[a-z0-9-]+)\b", re.I),
 )
 _LOG = logging.getLogger(__name__)
+_PINNED_CHECKOUT = (
+    "The host-pinned read-only checkout for `ref` at `head` is at `checkout`. "
+    "Use that directory, not the starting cwd; interpret relative `paths` relative to `checkout`. "
+    "To verify the pinned commit, read HEAD in the private Git directory named by `checkout/.git`. "
+)
 
 
 @dataclass(frozen=True)
@@ -242,7 +247,9 @@ class SpareSearches:
 
         activation = self.service.activation_id("sc", 0, head, scout.id)
         dossier = (
-            "Read-only codebase scout. Answer the question from the pinned tree. Give a concise plain-text answer "
+            "Read-only codebase scout. "
+            + _PINNED_CHECKOUT
+            + "Answer the question from the pinned tree. Give a concise plain-text answer "
             "with file and line references where useful; distinguish evidence from inference and say what you "
             "could not verify. Keep it under 3500 characters. Do not return raw tool dumps.\n\n"
             + json.dumps(
@@ -252,6 +259,7 @@ class SpareSearches:
                     "item": scout.item,
                     "ref": scout.ref,
                     "head": head,
+                    "checkout": str(path.resolve()),
                 },
                 indent=2,
             )
@@ -436,12 +444,15 @@ class SpareSearches:
             return {"reason": "the storm or its assignments changed while preparing"}
         self.reset()
         dossier = (
-            'Read-only residual search. Inspect the pinned tree for one independent uncovered slice, closeout, or blocker. If nothing actionable remains, return {"kind":"none"}. Answer with one JSON object {kind, evidence, action, paths}.\n\n'
+            "Read-only residual search. "
+            + _PINNED_CHECKOUT
+            + 'Inspect the pinned tree for one independent uncovered slice, closeout, or blocker. If nothing actionable remains, return {"kind":"none"}. Answer with one JSON object {kind, evidence, action, paths}.\n\n'
             + json.dumps(
                 {
                     "objective": self.work.config.goal,
                     "ref": lead.ref,
                     "head": head,
+                    "checkout": str(path.resolve()),
                     "item": {
                         "id": lead.item.id,
                         "status": lead.item.status,
