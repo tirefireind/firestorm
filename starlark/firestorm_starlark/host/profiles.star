@@ -286,7 +286,7 @@ _control_actions = [
     "steer_goal",
     "queue_plan_item",
 ]
-_publication_actions = ["create_branch", "open_pull", "register_pr", "edit_pull", "close_pull"]
+_publication_actions = ["create_branch", "adopt_branch", "open_pull", "register_pr", "edit_pull", "close_pull"]
 
 _conversation_modes = {
     "implementer": {

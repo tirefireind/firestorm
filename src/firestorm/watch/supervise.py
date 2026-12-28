@@ -2729,7 +2729,19 @@ class Supervising:
             sha = self.forgejo.branch_head(name)
             if sha is None:
                 raise ValueError(f"there is no branch {name}")
-            self.records.add_branch(config.id, name, "(adopted)", sha, now)
+            store, web = self.service.store, self.service.web_store
+            # Serialize competing branch claims in the dispatch database.
+            with store.q.transaction(mode="IMMEDIATE") as tx:
+                owners = store._branch_owners(web, config.repo_key, config.repo, name)
+                owners.update(row.owner_job_id for row in web.q.open_pr_head_owners(repo=config.repo_key, branch=name))
+                owners.discard(config.id)
+                if owners:
+                    raise ValueError(f"cannot adopt {name}; already owned by {', '.join(sorted(owners))}")
+                tx.insert_dispatch_branch(
+                    watch_id=config.id, branch=name, base="(adopted)", sha=sha, created_at=_stamp(now)
+                )
+            if config.interactive:
+                return f"adopted {name} at {sha[:10]}; call register_pr for any existing open PR on it"
             return f"adopted {name} at {sha[:10]}; pull requests into it merge here"
         if action == "open_pull":
             head = payload["head"]

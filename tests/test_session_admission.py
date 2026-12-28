@@ -1,4 +1,4 @@
-"""The installed admission policy preserves the previous release's capability and admission contracts."""
+"""The installed admission policy enforces the capability and admission contracts."""
 
 import sqlite3
 from contextlib import closing
@@ -38,7 +38,7 @@ CONVERSATION_CONTROL = {
     [
         (
             "implementer",
-            CONVERSATION_CONTROL | {"create_branch", "open_pull", "register_pr", "edit_pull", "close_pull"},
+            CONVERSATION_CONTROL | {"create_branch", "adopt_branch", "open_pull", "register_pr", "edit_pull", "close_pull"},
         ),
         ("summit", CONVERSATION_CONTROL),
         ("investigate", set()),
@@ -46,7 +46,7 @@ CONVERSATION_CONTROL = {
         ("unknown-historical-mode", set()),
     ],
 )
-def test_conversation_action_ceiling_preserves_the_legacy_allowlist(mode, extra):
+def test_conversation_action_ceiling_enforces_the_mode_allowlist(mode, extra):
     actions = set(prime_actions().manifest) | {"unknown-action"}
     allowed = {"set_title"} | extra
     assert {action for action in actions if commands.conversation_allows_action(mode, action)} == allowed

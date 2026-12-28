@@ -2100,6 +2100,87 @@ def test_chat_register_pr_requires_an_authoritative_branch_assignment(tmp_path: 
     assert rig.web.q.pr_owner(repo=config.repo_key, pr_number=registered.number).owner_job_id == owner
 
 
+@pytest.mark.parametrize("delegated", [False, True], ids=["apex", "delegated"])
+def test_chat_adopts_existing_branches_and_registers_an_open_pr(tmp_path: Path, delegated: bool) -> None:
+    rig = Rig(tmp_path)
+    delegation = {"started_by": "sv-netauth", "parent_job_id": "sv-netauth", "bounded": True} if delegated else {}
+    owner = commands.create_agent(rig.web, mode="implementer", task="Continue an existing PR.", **delegation)["job_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [launch] = rig.runners.launched
+    session = launch["activation_id"]
+    config = service.config
+    assert config.apex is not delegated
+    initial_branch = rig.checkout.session_branch(Path(launch["cwd"]))
+    branch, component = "arrdem/existing-stack", "arrdem/existing-component"
+    pr = pull(72, head_ref=branch, author=config.login, head_repo=config.repo, base_repo=config.repo)
+    component_pr = replace(pr, number=73, head_ref=component, base_ref=branch)
+    rig.forgejo.branches.update({branch: pr.head_sha, component: component_pr.head_sha})
+    rig.forgejo.pulls.update({pr.number: pr, component_pr.number: component_pr})
+    assert not rig.web.q.pr_owner(repo=config.repo_key, pr_number=pr.number)
+
+    rig.ask(session, "adopt_branch", branch=branch)
+    rig.ask(session, "register_pr", pr=pr.number)
+    rig.ask(session, "adopt_branch", branch=component)
+    rig.settle(session)
+    rig.tick(10, service)
+
+    receipt = rig.told(session)
+    assert f"adopted {branch} at {pr.head_sha[:10]}; call register_pr" in receipt
+    assert "pull requests into it merge here" not in receipt
+    assert f"registered #{pr.number} for {owner}" in receipt
+    for owned_pr in (pr, component_pr):  # The observer also finds publications on the second grant.
+        assert rig.web.q.pr_owner(repo=config.repo_key, pr_number=owned_pr.number).owner_job_id == owner
+    before = service.work.records.branches(owner)
+    assert {row.branch for row in before} == {initial_branch, branch, component}
+    assert rig.checkout.session_branch(Path(launch["cwd"])) == initial_branch
+
+    rig.ask(session, "adopt_branch", branch=branch)  # Our grant and our open PR are not conflicts.
+    rig.tick(20, service)
+    assert rig.told(session).count(f"adopted {branch} at") == 2
+    assert service.work.records.branches(owner) == before
+
+
+@pytest.mark.parametrize("claim", ["branch", "open-pr"])
+def test_chat_adoption_refuses_another_jobs_claim(tmp_path: Path, claim: str) -> None:
+    rig = Rig(tmp_path)
+    existing = "sv-netauth"
+    owner = commands.create_agent(rig.web, mode="implementer", task="Continue an existing branch.")["job_id"]
+    service = rig.make(owner)
+    rig.tick(0, service)
+    [launch] = rig.runners.launched
+    session = launch["activation_id"]
+    config = service.config
+    branch = "arrdem/already-claimed"
+    pr = pull(72, head_ref=branch, author=config.login, head_repo=config.repo, base_repo=config.repo)
+    rig.forgejo.branches[branch] = pr.head_sha
+    if claim == "branch":
+        service.work.records.add_branch(existing, branch, "trunk", pr.head_sha, NOW)
+    else:
+        rig.forgejo.pulls[pr.number] = pr
+        rig.web.register_pr_ownership(config.repo_key, pr, existing)
+    before = service.work.records.branches(owner)
+
+    rig.ask(session, "adopt_branch", branch=branch)
+    rig.settle(session)
+    rig.tick(10, service)
+
+    assert f"cannot adopt {branch}; already owned by {existing}" in rig.told(session)
+    assert service.work.records.branches(owner) == before
+    assigned = service.store.branch_owner(rig.web, config.repo_key, config.repo, branch)
+    if claim == "branch":
+        assert assigned == existing
+    else:
+        assert assigned is None
+        assert rig.web.q.pr_owner(repo=config.repo_key, pr_number=pr.number).owner_job_id == existing
+
+    rig.web.set_job_state(existing, "archived")
+    rig.ask(session, "adopt_branch", branch=branch)
+    rig.tick(20, service)
+    assert f"adopted {branch} at" in rig.told(session)
+    assert service.store.branch_owner(rig.web, config.repo_key, config.repo, branch) == owner
+
+
 def test_a_loose_apex_steers_a_storm_and_receives_the_result_in_chat(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     owner = commands.create_agent(rig.web, mode="summit", task="Survey the existing storms.")["conversation_id"]
