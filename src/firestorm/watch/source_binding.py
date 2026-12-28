@@ -1,9 +1,9 @@
-"""Bind installed event sources to the clients owned by a watch job."""
+"""Bind installed event sources to standing settings and the clients owned by a watch job."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from firestorm.plugins.chit import ChitFrontier
 from firestorm.plugins.forgejo import ForgejoPulls
@@ -11,7 +11,10 @@ from firestorm.plugins.ledger import SinbinEntries
 from firestorm.plugins.midden import MiddenFlakes
 from firestorm.plugins.protocol import Effect, HostAccess
 from firestorm.plugins.registry import PLUGINS
-from firestorm.watch.config import CHIT, LEDGER, MEND, REVIEW
+from firestorm.plugins.saved import source_sessions
+from firestorm.watch.config import CHIT, LEDGER, MEND, REVIEW, WatchConfig, validate_source
+from firestorm.watch.mend_policy import MEND_BRANCH_PREFIX, MendPolicy
+from firestorm.watch.policy import Policy
 from firestorm.watch.sources import EventRecord, EventSource
 
 
@@ -42,19 +45,148 @@ class BoundPoll:
         return self.effect.run(self.access, self.source, cursor, now)
 
 
+@dataclass(frozen=True)
+class StandingSourceBinding(SourceBinding):
+    """Adapt a standing declaration and merge operator controls without changing its transport."""
+
+    trigger_options: Callable[[Mapping[str, Any]], dict[str, Any]]
+    trigger_settings: Callable[[WatchConfig, Mapping[str, Any], Mapping[str, Any]], WatchConfig]
+    merge_scope: Callable[[WatchConfig, WatchConfig, Mapping[str, Any]], Policy | MendPolicy]
+
+    def from_trigger(
+        self,
+        name: str,
+        repo: Mapping[str, Any],
+        identity: Mapping[str, Any],
+        trigger: Mapping[str, Any],
+    ) -> WatchConfig:
+        every = min((event["every"]["seconds"] for event in trigger["on"] if event["kind"] == "timer"), default=0)
+        source = trigger["source"]
+        options = {
+            "forge": repo["forge"],
+            "repo": repo["repo"],
+            "clone": repo["clone"],
+            "trusted_ref": repo["trusted_ref"],
+            "login": identity["login"],
+            "credential": credential_reference(identity["token"]),
+            "role": source_sessions(self.source_kind)[0],
+        }
+        options.update(self.trigger_options(source))
+        settings = self.trigger_settings(validate_source(name, self.source_kind, options), source, identity)
+        webhook_events = tuple(
+            sorted({name for event in trigger["on"] if event["kind"] == "webhook" for name in event["events"]})
+        )
+        return replace(settings, interval_seconds=every, trigger_bound=True, webhook_events=webhook_events)
+
+    def merge_saved(
+        self, applied: WatchConfig, options: Mapping[str, Any], attributes: Mapping[str, Any]
+    ) -> WatchConfig:
+        current = validate_source(applied.id, self.source_kind, options)
+        existing = cast("Policy | MendPolicy", current.policy)  # Only review and repair sources stand.
+        policy = replace(
+            self.merge_scope(applied, current, attributes),
+            max_attempts=existing.max_attempts,
+            redispatch_after_seconds=existing.redispatch_after_seconds,
+            redispatch_backoff_cap_seconds=existing.redispatch_backoff_cap_seconds,
+        )
+        return replace(
+            applied,
+            policy=policy,
+            enabled=current.enabled,
+            dry_run=applied.dry_run or current.dry_run,
+            agent_token=current.agent_token,
+            max_nudges=current.max_nudges,
+            runner_secrets=current.runner_secrets,
+            readable_paths=current.readable_paths,
+        )
+
+
+def credential_reference(token: str) -> str:
+    source, reference = token.removeprefix("<SECRET:").removesuffix(">").split(":", 1)
+    return f"env:{reference}" if source == "env" else reference
+
+
+def _pull_settings(config: WatchConfig, source: Mapping[str, Any], _identity: Mapping[str, Any]) -> WatchConfig:
+    return replace(
+        config,
+        policy=replace(
+            cast("Policy", config.policy),
+            active_within_seconds=(source.get("active_within") or {}).get("seconds"),
+            exclude_labels=tuple(source["exclude_labels"]),
+        ),
+    )
+
+
+def _midden_options(source: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "midden": source["url"],
+        "midden_credential": credential_reference(source["token"]),
+        "repair": {"branch_prefix": MEND_BRANCH_PREFIX},
+    }
+
+
+def _ledger_options(source: Mapping[str, Any]) -> dict[str, Any]:
+    return {"ledger": source["path"], "repair": {"branch_prefix": "firestorm/ledger-"}}
+
+
+def _author_settings(config: WatchConfig, _source: Mapping[str, Any], identity: Mapping[str, Any]) -> WatchConfig:
+    return replace(config, author_name=identity.get("name") or "", author_email=identity.get("email") or "")
+
+
+def _pull_scope(applied: WatchConfig, current: WatchConfig, _attributes: Mapping[str, Any]) -> Policy:
+    policy, existing = cast("Policy", applied.policy), cast("Policy", current.policy)
+    return replace(
+        policy,
+        min_pr=existing.min_pr,
+        only_pulls=existing.only_pulls,
+        max_age_seconds=existing.max_age_seconds,
+        exclude_labels=tuple(dict.fromkeys([*policy.exclude_labels, *existing.exclude_labels])),
+    )
+
+
+def _repair_scope(applied: WatchConfig, current: WatchConfig, attributes: Mapping[str, Any]) -> MendPolicy:
+    policy, existing = cast("MendPolicy", applied.policy), cast("MendPolicy", current.policy)
+    return replace(
+        policy,
+        branch_prefix=policy.branch_prefix if attributes.get("branch_prefix") else existing.branch_prefix,
+        labels=existing.labels,
+        only_spans=existing.only_spans,
+        exclude_labels=existing.exclude_labels,
+        min_age_seconds=existing.min_age_seconds,
+    )
+
+
 SOURCE_BY_TRIGGER = {
-    ForgejoPulls.kind: SourceBinding(REVIEW, lambda work: ForgejoPulls(work.forgejo), "observe_pulls", "read_pulls"),
-    MiddenFlakes.kind: SourceBinding(
-        MEND, lambda work: MiddenFlakes(work.items, lambda: work.config.trusted_ref), "observe_flakes", "read_flakes"
+    ForgejoPulls.kind: StandingSourceBinding(
+        REVIEW,
+        lambda work: ForgejoPulls(work.forgejo),
+        "observe_pulls",
+        "read_pulls",
+        trigger_options=lambda _source: {},
+        trigger_settings=_pull_settings,
+        merge_scope=_pull_scope,
     ),
-    SinbinEntries.kind: SourceBinding(
+    MiddenFlakes.kind: StandingSourceBinding(
+        MEND,
+        lambda work: MiddenFlakes(work.items, lambda: work.config.trusted_ref),
+        "observe_flakes",
+        "read_flakes",
+        trigger_options=_midden_options,
+        trigger_settings=_author_settings,
+        merge_scope=_repair_scope,
+    ),
+    SinbinEntries.kind: StandingSourceBinding(
         LEDGER,
         lambda work: SinbinEntries(work.items, lambda: work.config.trusted_ref),
         "observe_entries",
         "read_entries",
+        trigger_options=_ledger_options,
+        trigger_settings=_author_settings,
+        merge_scope=_repair_scope,
     ),
 }
-_SOURCES = {source.source_kind: source for source in SOURCE_BY_TRIGGER.values()} | {
+STANDING_BY_KIND = {source.source_kind: source for source in SOURCE_BY_TRIGGER.values()}
+_SOURCES: dict[str, SourceBinding] = STANDING_BY_KIND | {
     CHIT: SourceBinding(
         CHIT, lambda work: ChitFrontier(work.chit, lambda: work.config), "observe_tickets", "read_tickets"
     ),

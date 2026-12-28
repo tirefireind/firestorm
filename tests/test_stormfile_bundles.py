@@ -4,6 +4,7 @@ it is a set of templates a job is invoked from, and the job brings its goal."""
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace
@@ -18,7 +20,13 @@ from types import SimpleNamespace
 import pytest
 
 from firestorm.bundles import stormfile
-from firestorm.bundles.binding import actor_launch_settings, applied_chart, standing_targets
+from firestorm.bundles.binding import (
+    actor_launch_settings,
+    applied_chart,
+    standing_job_settings,
+    standing_targets,
+    trigger_config,
+)
 from firestorm.bundles.cli import main
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.history import HistoricalRules
@@ -857,6 +865,118 @@ def test_nested_reviewer_prompt_is_checked_and_critic_is_optional(tmp_path: Path
     assert flow["attr"]["report_protocol"]["digest"].startswith("sha256:")
     stormfile.write_text(source.replace('name = "schema"', 'name = "with spaces"'))
     assert "reviewer name" in check(stormfile)[0]
+
+
+def test_standing_trigger_descriptors_preserve_transport_and_refuse_mismatches(tmp_path: Path) -> None:
+    install(build_stormfile(STORMFILE), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    installed = standing_targets(tmp_path)
+    for job in ("cl-review", "cl-mend", "cl-isolated"):
+        applied, found = installed[job]
+        trigger = copy.deepcopy(next(trigger for trigger in found.triggers if trigger["target"] == job))
+        config = trigger_config(found.target, trigger)
+        repo, identity = found.target["attr"]["repo"], found.target["attr"]["identity"]
+        assert (config.id, config.kind, config.forgejo_url, config.repo, config.clone_url, config.trusted_ref) == (
+            job,
+            applied.kind,
+            repo["forge"],
+            repo["repo"],
+            repo["clone"],
+            repo["trusted_ref"],
+        )
+        assert config.credential == f"env:{identity['token'].removeprefix('<SECRET:env:').removesuffix('>')}"
+        assert config.trigger_bound
+        if job == "cl-review":
+            assert config.interval_seconds == 300
+            assert config.webhook_events == ("pull_request", "pull_request_review")
+            assert config.policy.active_within_seconds == 72 * 3600
+            assert config.policy.exclude_labels == ("stale: needs rework", "do not merge")
+            trigger["on"].extend(
+                [
+                    {"kind": "timer", "every": {"seconds": 30}},
+                    {"kind": "webhook", "events": ["push", "pull_request"]},
+                ]
+            )
+            normalized = trigger_config(found.target, trigger)
+            assert normalized.interval_seconds == 30
+            assert normalized.webhook_events == ("pull_request", "pull_request_review", "push")
+        else:
+            assert config.interval_seconds == 900 and config.webhook_events == ()
+            assert (config.author_name, config.author_email) == ("claude", "claude@claude.ai")
+            if job == "cl-mend":
+                assert (config.midden_url, config.midden_credential) == (
+                    "https://midden.tirefireind.us",
+                    "env:FIRESTORM_MIDDEN_TOKEN",
+                )
+            else:
+                assert config.ledger_path == "tools/ci/isolated/isolated-tests.sinbin"
+        for key in ("repo", "identity"):
+            bad = copy.deepcopy(trigger)
+            bad["source"][key] = "wrong"
+            with pytest.raises(BundleError, match="same repository and identity"):
+                trigger_config(found.target, bad)
+        bad = copy.deepcopy(trigger)
+        bad["source"]["kind"] = "unsupported"
+        with pytest.raises(KeyError):
+            trigger_config(found.target, bad)
+
+
+def test_standing_saved_policy_refusal_and_precedence(tmp_path: Path) -> None:
+    install(build_stormfile(STORMFILE), tmp_path, environ=SECRETS, read_1password=lambda _: True)
+    installed = standing_targets(tmp_path)
+    common = {
+        "forge": "https://git.tirefireind.us",
+        "repo": "contact-light/source",
+        "clone": "ssh://saved/clone.git",
+        "login": "saved-user",
+        "credential": "env:SAVED_TOKEN",
+        "enabled": False,
+        "retry": {"attempts": 5, "nudges": 0},
+    }
+    repairs = {
+        **common,
+        "role": "mender",
+        "repair": {"branch_prefix": "saved/repair-"},
+        "scope": {"labels": ["saved-*"], "only_spans": [7]},
+        "runner_secrets": {"mender": {"RUNNER_KEY": "saved-secret"}},
+    }
+    review = {
+        **common,
+        "role": "critic",
+        "scope": {"only_pulls": [17], "exclude_labels": ["saved-exclude"]},
+        "runner_secrets": {"critic": {"RUNNER_KEY": "saved-secret"}},
+    }
+    for job, options in (
+        ("cl-review", review),
+        ("cl-mend", {**repairs, "midden": "https://saved", "midden_credential": "env:SAVED_MIDDEN"}),
+        ("cl-isolated", {**repairs, "ledger": "saved/tests.sinbin"}),
+    ):
+        applied, found = installed[job]
+        saved = {"kind": applied.kind, "options": options}
+        merged = standing_job_settings(installed[job], saved)
+        assert (merged.id, merged.forgejo_url, merged.clone_url, merged.credential) == (
+            applied.id,
+            applied.forgejo_url,
+            applied.clone_url,
+            applied.credential,
+        )
+        assert (merged.enabled, merged.max_nudges, merged.runner_secrets) == (False, 0, options["runner_secrets"])
+        assert merged.slots == applied.slots and merged.policy.max_attempts == 5
+        assert standing_job_settings(installed[job], {"kind": "different", "options": {}}) == applied
+        with pytest.raises(ValueError):
+            standing_job_settings(installed[job], {"kind": applied.kind, "options": {}})
+        if job == "cl-review":
+            assert merged.policy.only_pulls == (17,)
+            assert merged.policy.exclude_labels == (*applied.policy.exclude_labels, "saved-exclude")
+            assert merged.policy.hold_labels == applied.policy.hold_labels
+        else:
+            assert merged.policy.branch_prefix == applied.policy.branch_prefix != "saved/repair-"
+            assert (merged.policy.labels, merged.policy.only_spans) == (("saved-*",), (7,))
+            assert (merged.midden_url, merged.ledger_path) == (applied.midden_url, applied.ledger_path)
+            no_prefix = replace(
+                found,
+                target={**found.target, "attr": {**found.target["attr"], "branch_prefix": ""}},
+            )
+            assert standing_job_settings((applied, no_prefix), saved).policy.branch_prefix == "saved/repair-"
 
 
 @pytest.mark.parametrize(

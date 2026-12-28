@@ -13,23 +13,19 @@ from firestorm.bundles import params
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, BundleError, Deployment, read
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
-from firestorm.plugins.saved import actor_paths, attachment_fields, attachment_ref, source_sessions, target_binding
+from firestorm.plugins.saved import actor_paths, attachment_fields, attachment_ref, target_binding
 from firestorm.plugins.saved import adapter as adapter
 from firestorm.statechart import StateChart
 from firestorm.watch.config import (
-    LEDGER,
-    MEND,
-    REVIEW,
     SUPERVISE,
     RebasePolicy,
     WatchConfig,
     supervisor_allocation,
-    validate_source,
 )
 from firestorm.watch.efficacy import Thresholds
-from firestorm.watch.mend_policy import MEND_BRANCH_PREFIX
-from firestorm.watch.source_binding import SOURCE_BY_TRIGGER
+from firestorm.watch.source_binding import SOURCE_BY_TRIGGER, STANDING_BY_KIND
 from firestorm.watch.source_binding import bind_event_source as bind_event_source
+from firestorm.watch.source_binding import credential_reference as credential_reference  # noqa: PLC0414
 
 # This reserved export opts the catch_up slot into the phased host protocol.
 CATCH_UP_V2 = "catch_up_v2"
@@ -596,11 +592,6 @@ def job_binding(
     }
 
 
-def credential_reference(token: str) -> str:
-    source, reference = token.removeprefix("<SECRET:").removesuffix(">").split(":", 1)
-    return f"env:{reference}" if source == "env" else reference
-
-
 def _rebase_settings(attributes: dict[str, Any]) -> RebasePolicy | None:
     if not attributes:
         return None
@@ -719,40 +710,7 @@ def trigger_config(target: dict[str, Any], trigger: dict[str, Any]) -> WatchConf
     identity = attributes["identity"]
     if source["repo"] != repo["name"] or source.get("identity", identity["login"]) != identity["login"]:
         raise BundleError([f"{target['name']}: target and trigger must use the same repository and identity"])
-    source_binding = SOURCE_BY_TRIGGER[source["kind"]]
-    kind = source_binding.source_kind
-    every = min((event["every"]["seconds"] for event in trigger["on"] if event["kind"] == "timer"), default=0)
-    options = {
-        "forge": repo["forge"],
-        "repo": repo["repo"],
-        "clone": repo["clone"],
-        "trusted_ref": repo["trusted_ref"],
-        "login": identity["login"],
-        "credential": credential_reference(identity["token"]),
-        "role": source_sessions(kind)[0],
-    }
-    if kind == MEND:
-        options.update(midden=source["url"], midden_credential=credential_reference(source["token"]))
-    elif kind == LEDGER:
-        options["ledger"] = source["path"]
-    if kind in (MEND, LEDGER):
-        options["repair"] = {"branch_prefix": MEND_BRANCH_PREFIX if kind == MEND else "firestorm/ledger-"}
-    settings = validate_source(target["name"], kind, options)
-    if kind == REVIEW:
-        settings = replace(
-            settings,
-            policy=replace(
-                settings.policy,
-                active_within_seconds=(source.get("active_within") or {}).get("seconds"),
-                exclude_labels=tuple(source["exclude_labels"]),
-            ),
-        )
-    else:
-        settings = replace(settings, author_name=identity.get("name") or "", author_email=identity.get("email") or "")
-    webhook_events = tuple(
-        sorted({name for event in trigger["on"] if event["kind"] == "webhook" for name in event["events"]})
-    )
-    return replace(settings, interval_seconds=every, trigger_bound=True, webhook_events=webhook_events)
+    return SOURCE_BY_TRIGGER[source["kind"]].from_trigger(target["name"], repo, identity, trigger)
 
 
 def standing_targets(
@@ -800,42 +758,7 @@ def standing_job_settings(
     applied, found = direct
     if not saved or saved["kind"] != applied.kind:
         return applied
-    current = validate_source(applied.id, saved["kind"], saved["options"])
-    policy = applied.policy
-    existing = current.policy
-    if applied.kind == REVIEW:
-        policy = replace(
-            policy,
-            min_pr=existing.min_pr,
-            only_pulls=existing.only_pulls,
-            max_age_seconds=existing.max_age_seconds,
-            exclude_labels=tuple(dict.fromkeys([*policy.exclude_labels, *existing.exclude_labels])),
-            max_attempts=existing.max_attempts,
-            redispatch_after_seconds=existing.redispatch_after_seconds,
-            redispatch_backoff_cap_seconds=existing.redispatch_backoff_cap_seconds,
-        )
-    elif applied.kind in (MEND, LEDGER):
-        policy = replace(
-            policy,
-            branch_prefix=policy.branch_prefix if found.target["attr"].get("branch_prefix") else existing.branch_prefix,
-            labels=existing.labels,
-            only_spans=existing.only_spans,
-            exclude_labels=existing.exclude_labels,
-            min_age_seconds=existing.min_age_seconds,
-            max_attempts=existing.max_attempts,
-            redispatch_after_seconds=existing.redispatch_after_seconds,
-            redispatch_backoff_cap_seconds=existing.redispatch_backoff_cap_seconds,
-        )
-    return replace(
-        applied,
-        policy=policy,
-        enabled=current.enabled,
-        dry_run=applied.dry_run or current.dry_run,
-        agent_token=current.agent_token,
-        max_nudges=current.max_nudges,
-        runner_secrets=current.runner_secrets,
-        readable_paths=current.readable_paths,
-    )
+    return STANDING_BY_KIND[applied.kind].merge_saved(applied, saved["options"], found.target["attr"])
 
 
 def applied_chart(bundle: Bundle, reference: dict[str, str]) -> StateChart:
