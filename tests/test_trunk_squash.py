@@ -111,7 +111,7 @@ def sweep(rig, watch, *, after=0):
 def traces(watch, pr, *, phase="scope"):
     row = watch.store.q.latest_decision_trace(
         watch_id="cl-review",
-        chart=watch.bound.landing_chart.name,
+        chart=watch.bound.review.landing.name,
         entity_key=f"pr:{pr.number}",
         phase=phase,
     )
@@ -499,7 +499,7 @@ def test_pinned_landing_replays_on_identical_recorded_facts(tmp_path):
     approve(rig.forgejo, pr)
     sweep(rig, watch)
     recorded = traces(watch, pr, phase="settled")
-    chart = watch.bound.landing_chart
+    chart = watch.bound.review.landing
     pinned = StateChart.from_definition(chart.definition, chart.name)
     assert pinned.decide(recorded["facts"]) == recorded["outcome"]
     assert recorded["outcome"]["path"] == ["campaign", "readiness"]
@@ -741,7 +741,7 @@ def test_wildcard_owner_grant_admits_standalone_claude_pr_on_namespace_prefix(tm
     rig.forgejo.pulls[pr.number] = pr
     approve(rig.forgejo, pr)
     sweep(rig, watch)
-    fields = watch.bound.landing_chart.observation_fields
+    fields = watch.bound.review.landing.observation_fields
     assert ("owner_is_conversation" in fields) == (not legacy_pin)
     assert merger.merged == [(pr.number, pr.head_sha)]
 

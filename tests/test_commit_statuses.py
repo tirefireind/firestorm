@@ -437,7 +437,7 @@ def test_shipped_readiness_does_not_read_the_running_turn_definition(tmp_path, m
     assert _state(rig, pr, READY) == "success"
     assert forge.merge_styles == ["squash"] and not forge.merged
     assert watch.bound.manifest_id == stock.manifest_id
-    assert (watch.bound.review_continuation.verdicts.definition["override"] is None) == legacy
+    assert (watch.bound.review.continuation.verdicts.definition["override"] is None) == legacy
     entity = f"pr:{pr.number}"
     phase = "verdicts_at_head"
     receipts = replay_review_continuation(tmp_path, watch.job_id, entity)

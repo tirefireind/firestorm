@@ -487,7 +487,7 @@ class ProtectedLanding:
             and not facts["shared_branch"]
             and facts["ancestry"] == "independent"
             and facts["stack_parents"] in ([], [pr.base_ref])
-            and scope(pr, now=now, policy=config.policy, chart=watch.service.bound.turn_chart) is None
+            and scope(pr, now=now, policy=config.policy, chart=watch.service.bound.review.turns.scope_chart) is None
             and not objection
             and bool(
                 approval

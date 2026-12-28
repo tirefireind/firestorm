@@ -40,11 +40,12 @@ from firestorm.runtime.handoff import PhaseHandoff
 from firestorm.runtime.runner_client import RunnerRejected, RunnerSuspended
 from firestorm.statechart import StateChart
 from firestorm.store import Store
-from firestorm.watch import commands, review_reactor
+from firestorm.watch import commands, review_reactor, review_repair
 from firestorm.watch import service as watch_service
 from firestorm.watch.audit import PULL_HOLD, pull_resource
 from firestorm.watch.cases import WatchStore, read_packet, read_watch_status
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
+from firestorm.watch.review_binding import ReviewBinding
 from firestorm.watch.review_publication import PUBLICATION
 from firestorm.watch.review_repair import ReviewRepairDelivery, decide_repair
 from firestorm.watch.review_turn import TurnSlot
@@ -1821,6 +1822,46 @@ def choose(facts):
         assert not messages
 
 
+def test_repair_arbitration_reuses_live_binding_across_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pr, repo = pull(80), "https://forge/o/r"
+    rig = Rig(tmp_path, [pr])
+    apply_standing_review(tmp_path)
+    session = register_chat(rig)
+    rig.runners.summaries[session]["agent_phase"] = "running"
+    rig.web.register_pr_ownership(repo, pr, "change-team")
+    [review] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(review, "request_changes")
+    rig.tick(20)
+    [queued] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert queued.state == "queued"
+
+    policy = rig.service.bound.review.repair_arbitrator
+    assert policy.reference["kind"] == "graph_ref"
+    select = review_repair.choose_offer
+    calls = []
+
+    def observe(candidate, facts):
+        choice = select(candidate, facts)
+        calls.append((candidate, candidate._rules, choice))
+        # Leave the first offer queued to exercise another reconciliation.
+        return None if len(calls) == 1 else choice
+
+    monkeypatch.setattr(review_repair, "choose_offer", observe)
+    rig.runners.summaries[session]["agent_phase"] = "settled"
+    repairs = rig.service.work.repairs
+    for after in (40, 60):
+        asyncio.run(repairs.reconcile({pr.number: pr}, set(), NOW + timedelta(seconds=after)))
+    assert len(calls) == 2
+    assert all(candidate is policy and rules is policy._rules and choice == 0 for candidate, rules, choice in calls)
+    [message] = rig.web.pending_session_messages(session)
+    replay = replay_repair_arbitration(tmp_path, message.idempotency_key, web_state=tmp_path / "web.sqlite3")
+    assert replay["matches"]
+    assert replay["decision"]["revision"] == policy.revision
+    assert replay["decision"]["function"] == policy.reference
+    [active] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+    assert active.policy_pin == queued.policy_pin
+
+
 @pytest.mark.parametrize("effect", ["ignore", "escalate_consultation", "stale"])
 def test_published_approval_routes_only_the_selected_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effect: str,
@@ -2398,7 +2439,7 @@ def reactor(phase, facts):
     replay = replay_bundle(original.bundle, tmp_path, since=NOW.isoformat())
     [sample] = [row for row in replay["samples"]["unchanged"] if row["phase"] == "before_collect"]
     assert sample["after_policy"] == sample["before_policy"] == before["policy"]
-    assert rig.service.bound.review_reactor.policy == before["policy"]
+    assert rig.service.bound.review.reactor.policy == before["policy"]
     rig.web.submit_watch_trigger("cl-review", source="api")
     assert rig.tick(1)["sweep"]["reason"] == "trigger:api"
 
@@ -2406,7 +2447,7 @@ def reactor(phase, facts):
     deferred = rig.web.submit_watch_trigger("cl-review", source="api")["trigger_id"]
     assert rig.tick(2)["sweep"] is None
     assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [deferred]
-    assert rig.service.bound.review_reactor.policy != before["policy"]
+    assert rig.service.bound.review.reactor.policy != before["policy"]
 
 
 def test_replay_pinned_reactor_no_sweep_and_deferred_report_after_rebind(tmp_path: Path) -> None:
@@ -3464,7 +3505,7 @@ def step(phase, facts):
     [row] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
     route = rig.web.q.repair_decision(repo=repo, publication=row.publication)
     selection = json.loads(route.facts)["conflict_selection"]
-    pair = rig.service.bound.review_turns
+    pair = rig.service.bound.review.turns
     assert selection["revision"] == selection_revision
     assert selection["scope_reference"] == pair.reference(pair.scope_slot)
     assert selection["compat_reference"] == pair.reference(TurnSlot.COMPAT)
@@ -4531,8 +4572,8 @@ compat = review_admission
     assert tick["sweep"]["error"] is None, tick
     assert len(tick["sweep"]["dispatched"]) == 1
     bound = rig.service.bound
-    assert bound.turn_chart.digest == bound.turn_compat_chart.digest
-    assert bound.turn_chart.name != bound.turn_compat_chart.name
+    assert bound.review.turns.scope_chart.digest == bound.review.turns.compat_chart.digest
+    assert bound.review.turns.scope_chart.name != bound.review.turns.compat_chart.name
     rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
     compat_calls = [json.loads(row.observation_json) for row in rows if row.chart == "compat"]
     assert {call["start"] for call in compat_calls} == {None, "observe_review", "admit_offer"}
@@ -4542,7 +4583,7 @@ compat = review_admission
     [admit] = [row for row in rows if row.phase == "review_offer_grant"]
     observation = json.loads(admit.observation_json)
     assert admit.chart == "compat"
-    pinned = StateChart.from_definition(bound.turn_compat_chart.definition, admit.chart)
+    pinned = StateChart.from_definition(bound.review.turns.compat_chart.definition, admit.chart)
     assert (
         pinned.decide(
             observation["facts"], observation["prior_state"], *observation["additional_args"], start=observation["start"]
@@ -4584,8 +4625,8 @@ turn = storm.rule(name = "turn", arguments = stock.arguments[:{arity}], decision
     install(build_stormfile(path), tmp_path, environ={"REVIEWER": "secret"})
     tick = rig.tick()
     assert "fault" not in tick
-    assert rig.service.bound.turn_chart.entries == ("scope", "observe_review")
-    assert rig.service.bound.turn_offer_chart.entries == ("admit_offer",)
+    assert rig.service.bound.review.turns.scope_chart.entries == ("scope", "observe_review")
+    assert rig.service.bound.review.turns.offer_chart.entries == ("admit_offer",)
     assert rig.turns()[11] == ("author", "offer declined by separate chart")
     assert rig.runners.launched == []
     rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
@@ -4649,9 +4690,9 @@ def test_pinned_review_offer_on_same_named_ci_evidence(tmp_path, monkeypatch, fl
         monkeypatch.setattr(rig.service.scheduler, "offer", capture)
         result = rig.tick(400)["sweep"]
         assert result["error"] is None, result
-        assert rig.service.bound.landing_chart.name == "ktf_landing"
+        assert rig.service.bound.review.landing.name == "ktf_landing"
         if flow == "custom" and managed == "no" and not gate:
-            pair = rig.service.bound.review_turns
+            pair = rig.service.bound.review.turns
             assert pair.turn is pair.baseline
             assert pair.scope_slot == "turn_baseline"
             assert pair.reference(pair.scope_slot) == rig.service.bound.target["decisions"]["turn_baseline"]
@@ -4665,7 +4706,7 @@ def test_pinned_review_offer_on_same_named_ci_evidence(tmp_path, monkeypatch, fl
             if row.phase != "review_offer":
                 continue
             captured = json.loads(row.observation_json)
-            chart = rig.service.bound.turn_offer_chart or rig.service.bound.turn_chart
+            chart = rig.service.bound.review.turns.offer_chart
             first, second, third = captured["facts"], captured["prior_state"], captured["additional_args"][0]
             observed[first["number"]] = third["checks"]
             assert (
@@ -5432,7 +5473,7 @@ def test_pre_admission_applied_turn_still_uses_the_strict_v1_schema(tmp_path: Pa
     result = rig.tick(400)["sweep"]
     assert result["error"] is None, result
     [activation] = result["dispatched"]
-    chart = rig.service.bound.turn_chart
+    chart = rig.service.bound.review.turns.scope_chart
     assert chart.arity == 2
     rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
     calls = [json.loads(row.observation_json) for row in rows if row.chart == chart.name]
@@ -6493,3 +6534,61 @@ def test_terminal_pr_observation_retires_review_repair_question(tmp_path: Path, 
     assert not rig.web.review_repair_circuit_open(repo, pr.number)
     with pytest.raises(ValueError, match="superseded"):
         rig.web.answer_consultation_durable(job_id=job, consultation_id=cid, expected_revision=1, key="stale", option_id="extend")
+
+
+@pytest.mark.parametrize("variant", ["unbound", "legacy", "alias", "split"])
+def test_live_review_binding_turn_matrix(variant: str) -> None:
+    legacy = SimpleNamespace(name="old", digest="old-digest", arity=2, entries=("scope",))
+    baseline = SimpleNamespace(name="base", digest="base-digest", arity=3, entries=("scope", "observe_review"))
+    offer = SimpleNamespace(name="offer", digest="offer-digest", arity=3, entries=("admit_offer",))
+    compat = SimpleNamespace(name="compat", digest="compat-digest", arity=3, entries=("observe_review", "admit_offer"))
+    charts = {chart.name: chart for chart in (legacy, baseline, offer, compat)}
+    calls = []
+
+    def ref(name: str) -> dict[str, str]:
+        return {"kind": "machine_ref" if name == "old" else "graph_ref", "label": ":turn.star", "name": name}
+
+    def decision(reference):
+        calls.append(reference)
+        return charts[reference["name"]]
+
+    rules = SimpleNamespace(bundle=None, decision=decision)
+    decisions = {
+        "unbound": {},
+        "legacy": {"turn": ref("old"), "turn_compat": ref("compat")},
+        "alias": {"turn": ref("base"), "turn_baseline": ref("base")},
+        "split": {"turn": ref("offer"), "turn_baseline": ref("base"), "turn_compat": ref("compat")},
+    }[variant]
+    binding = ReviewBinding.compile(rules, {"decisions": decisions}, trigger_bound=False)
+    turns = binding.turns
+    assert turns.scope_chart is {"unbound": None, "legacy": legacy, "alias": baseline, "split": baseline}[variant]
+    assert turns.offer_chart is {"unbound": None, "legacy": legacy, "alias": baseline, "split": offer}[variant]
+    assert turns.reference(turns.scope_slot) == decisions.get(turns.scope_slot)
+    assert turns.reference(TurnSlot.COMPAT) == decisions.get("turn_compat")
+    assert turns.slot_for("review_offer") == TurnSlot.TURN
+    if variant == "alias":
+        assert turns.turn is turns.baseline
+        assert calls.count(ref("base")) == 1
+        assert turns.scope_slot == TurnSlot.BASELINE
+    if variant == "split":
+        assert turns.scope_chart.digest == "base-digest"
+        assert turns.offer_chart.digest == "offer-digest"
+
+
+def test_live_review_binding_refuses_invalid_pins_and_limits_landing() -> None:
+    charts = {
+        "bad_replay": SimpleNamespace(arity=2),
+        "bad_compat": SimpleNamespace(arity=3, entries=("observe_review",)),
+        "landing": SimpleNamespace(arity=1),
+    }
+    rules = SimpleNamespace(bundle=None, decision=lambda ref: charts[ref["name"]])
+    def ref(name):
+        return {"kind": "graph_ref", "label": ":rules.star", "name": name}
+
+    with pytest.raises(ValueError, match="auto_rebase must decide on one facts record"):
+        ReviewBinding.compile(rules, {"decisions": {"auto_rebase": ref("bad_replay")}}, trigger_bound=True)
+    with pytest.raises(ValueError, match="turn_compat must support v2"):
+        ReviewBinding.compile(rules, {"decisions": {"turn_compat": ref("bad_compat")}}, trigger_bound=True)
+    target = {"decisions": {"landing": ref("landing")}}
+    assert ReviewBinding.compile(rules, target, trigger_bound=False).landing is None
+    assert ReviewBinding.compile(rules, target, trigger_bound=True).landing is charts["landing"]

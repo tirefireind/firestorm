@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from starlark import StarlarkError
 
 from firestorm import storms
-from firestorm.bundles.binding import applied_chart, review_turn_slot, target_scope
+from firestorm.bundles.binding import applied_chart, target_scope
 from firestorm.bundles.repair import pinned_bundle
 from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
@@ -331,7 +331,7 @@ class ReplaySweep:
     def run(self, phase: str, *, rejection: ForgejoMergeRebaseConflict | None = None) -> Decision | None:
         watch, pr = self.watch, self.pr
         bound = watch.service.bound
-        chart = getattr(bound, "auto_rebase_chart", None)
+        chart = bound.review.auto_rebase.chart if bound.review.auto_rebase else None
         if chart is None:
             return None  # No host fallback or implicit application of today's policy.
         attempt = watch.cases.q.exact_auto_rebase_attempt(
@@ -538,19 +538,16 @@ class ReplaySweep:
         config, forge, web = watch.config, watch.forgejo, watch.service.web_store
         bound = watch.service.bound
         target = bound.target or {}
-        decisions = target.get("decisions", {})
-        if not (bound.manifest_id and decisions.get(SLOT)):
+        pin = bound.review.auto_rebase
+        if not (bound.manifest_id and pin):
             return False  # Never queue consent that dispatch cannot reconstruct.
-        pair = getattr(bound, "review_turns", None)
-        scope_reference = (
-            pair.reference(pair.scope_slot) if pair is not None
-            else decisions.get(review_turn_slot("scope", bound.turn_chart, bound.turn_baseline_chart))
-        )
-        compat_reference = pair.reference(TurnSlot.COMPAT) if pair is not None else decisions.get("turn_compat")
+        pair = bound.review.turns
+        scope_reference = pair.reference(pair.scope_slot)
+        compat_reference = pair.reference(TurnSlot.COMPAT)
         selection = {
             "kind": CONFLICT_SELECTING_CHART,
             "revision": bound.manifest_id,
-            "reference": decisions[SLOT],
+            "reference": pin.reference,
             "scope_reference": scope_reference,
             "compat_reference": compat_reference,
             "phase": phase,

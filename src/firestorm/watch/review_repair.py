@@ -17,7 +17,6 @@ from starlark import StarlarkError
 
 from firestorm import storms
 from firestorm.bundles.binding import target_scope
-from firestorm.bundles.manifest import Bundle
 from firestorm.bundles.repair import (
     DEFAULT_ARBITRATOR,
     DEFAULT_STEP,
@@ -324,21 +323,21 @@ class ReviewRepairs:
 
     def _repair_ref(self) -> tuple[str, dict[str, str]]:
         bound = self.service.bound
-        if bound.repair_step is not None:
-            return bound.manifest_id, bound.repair_step
+        if bound.review.repair_step is not None:
+            return bound.manifest_id, bound.review.repair_step.reference
         return pin_fallback(self.service.instance_root), DEFAULT_STEP
 
     def _repair_policy(self) -> RepairPolicy:
-        if self.service.bound.repair_policy is not None:
-            return self.service.bound.repair_policy
+        if self.service.bound.review.repair_step is not None:
+            return self.service.bound.review.repair_step
         pin_fallback(self.service.instance_root)
         return RepairPolicy(installed_policy(), DEFAULT_STEP, "step")
 
-    def _arbitrator(self) -> tuple[Bundle, dict[str, str]]:
-        """Bind one arbitrator per applied revision, independent of the repairs' pins."""
+    def _arbitrator(self) -> RepairPolicy:
+        """Use the applied arbitrator, independently of the repairs' pins."""
         bound, instance = self.service.bound, self.service.instance_root
-        if reference := (bound.target or {}).get("attr", {}).get("repair_arbitrator"):
-            return bound.bundle, reference
+        if policy := bound.review.repair_arbitrator:
+            return policy
         q = self.service.web_store.q
         key = {"watch_id": self.watch.config.id, "binding_revision": bound.manifest_id or ""}
         if not (pin := q.legacy_repair_arbitrator(**key)):
@@ -346,7 +345,7 @@ class ReviewRepairs:
             with q.transaction(mode="IMMEDIATE") as tx:
                 tx.pin_legacy_repair_arbitrator(**key, policy_revision=revision, reference=json.dumps(DEFAULT_ARBITRATOR))
                 pin = tx.legacy_repair_arbitrator(**key)
-        return pinned_bundle(instance, pin.policy_revision), json.loads(pin.reference)
+        return RepairPolicy(pinned_bundle(instance, pin.policy_revision), json.loads(pin.reference), "arbitration")
 
     def route(
         self, pr: PullRequest, review: dict[str, Any], outcome: dict[str, Any], *,
@@ -465,11 +464,11 @@ class ReviewRepairs:
             facts.pop(key, None)
         bound = self.service.bound
         repair_revision, reference = self._repair_ref()
-        revision = bound.manifest_id if bound.on_review_verdict else pin_fallback(self.service.instance_root)
+        revision = bound.manifest_id if bound.review.on_verdict else pin_fallback(self.service.instance_root)
         try:
             # The exact-base fence is a host concern, not part of the applied policy schema.
             decision = decide_repair(
-                {key: value for key, value in facts.items() if key != "require_exact_base"}, bound.on_review_verdict,
+                {key: value for key, value in facts.items() if key != "require_exact_base"}, bound.review.on_verdict,
             )
         except ValueError as exc:
             # A bad override must neither duplicate a published review nor wake an actor.
@@ -713,8 +712,7 @@ class ReviewRepairs:
         if not queued:
             return
         try:
-            arbitration_bundle, arbitrator = self._arbitrator()
-            arbitrate = RepairPolicy(arbitration_bundle, arbitrator, "arbitration")
+            arbitrate = self._arbitrator()
         except (OSError, ValueError, KeyError):
             log.exception("Cannot load repair arbitrator for %s", config.id)
             return
@@ -815,7 +813,7 @@ class ReviewRepairs:
             row, policy, effect = offers[chosen]
             action = effect["action"]
             arbitration = json.dumps({
-                "revision": arbitrate.revision, "function": arbitrator, "facts": facts, "choice": chosen,
+                "revision": arbitrate.revision, "function": arbitrate.reference, "facts": facts, "choice": chosen,
             })
             if action in ("reopen", "wake"):
                 if web.trigger_pr_repair_owner(row, action, watch_id=config.id, arbitration=arbitration):

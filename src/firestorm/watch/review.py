@@ -17,7 +17,7 @@ from time import monotonic
 from typing import Any
 
 from firestorm import storms
-from firestorm.bundles.binding import review_turn_slot, target_scope
+from firestorm.bundles.binding import target_scope
 from firestorm.bundles.manifest import digest
 from firestorm.bundles.prompt_fragments import director_context
 from firestorm.bundles.runtime import RuleError
@@ -54,7 +54,6 @@ from firestorm.watch.config import (
 from firestorm.watch.finding_similarity import FindingEmbeddings, extract_findings
 from firestorm.watch.landing import ProtectedLanding
 from firestorm.watch.owner_ci_wake import OWNER_CI_WAKE
-from firestorm.watch.owner_ci_wake import compatibility_policy as compatibility_owner_ci_wake
 from firestorm.watch.policy import (
     Decision,
     TurnObserver,
@@ -323,21 +322,12 @@ class Reviewing(ReplayObservations):
         return outcome["reason"] if outcome["action"] == "retire" else None
 
     def _turn_slot(self, phase: str) -> str:
-        bound = self.service.bound
-        pair = getattr(bound, "review_turns", None)
-        if pair is not None:
-            return TurnSlot.TURN if phase in {"review_offer", "review_offer_grant"} else pair.scope_slot
-        return review_turn_slot(
-            phase,
-            getattr(bound, "turn_offer_chart", None) or bound.turn_chart,
-            getattr(bound, "turn_baseline_chart", None),
-        )
+        return self.service.bound.review.turns.slot_for(phase)
 
     def _turn_evidence(self, trace: DecisionTrace, slot: str) -> DecisionTrace:
         bound = self.service.bound
-        pair = getattr(bound, "review_turns", None)
-        reference = pair.reference(TurnSlot(slot)) if pair is not None and slot in TurnSlot else None
-        policy = {"manifest_id": getattr(bound, "manifest_id", None), "chart_digest": trace.digest}
+        reference = bound.review.turns.reference(TurnSlot(slot)) if slot in TurnSlot else None
+        policy = {"manifest_id": bound.manifest_id, "chart_digest": trace.digest}
         if reference is not None:
             policy["ref"] = reference
         return trace.with_evidence(policy=policy)
@@ -391,10 +381,10 @@ class Reviewing(ReplayObservations):
             pr,
             now=now,
             policy=self.config.policy,
-            chart=self.service.bound.turn_chart,
+            chart=self.service.bound.review.turns.scope_chart,
             active_hold=self.cases.pull_held(self.config.repo_key, pr.number),
             intake={"circuit_paused": self.repairs.pauses_review(pr)},
-            compat=getattr(self.service.bound, "turn_compat_chart", None),
+            compat=self.service.bound.review.turns.compat_chart,
             observe=self._turn_trace(pr, now, phase, selection_turns=selection_turns),
         )
 
@@ -413,11 +403,11 @@ class Reviewing(ReplayObservations):
             pr,
             now=now,
             policy=self.config.policy,
-            chart=getattr(bound, "turn_offer_chart", None) or bound.turn_chart,
+            chart=bound.review.turns.offer_chart,
             intake=intake,
             decision=decision,
             recovering=recovering,
-            compat=getattr(bound, "turn_compat_chart", None),
+            compat=bound.review.turns.compat_chart,
             observe=self._turn_trace(pr, now, phase),
         )
 
@@ -435,9 +425,9 @@ class Reviewing(ReplayObservations):
         """Run the pinned read effects on one immutable head/base observation."""
         pr, now = replay.pr, replay.now
         bound, policy = self.service.bound, self.config.policy
-        chart = bound.turn_chart
-        compat = getattr(bound, "turn_compat_chart", None)
-        sweep_policy = getattr(bound, "review_sweep", None)
+        chart = bound.review.turns.scope_chart
+        compat = bound.review.turns.compat_chart
+        sweep_policy = bound.review.sweep
         target = bound.target or {}
         intake = {
             "custom_flow": bool(bound.rule_workflow and target.get("implementation") and not target.get("adapter"))
@@ -598,7 +588,7 @@ class Reviewing(ReplayObservations):
         admissions: dict,
         selection_turns: dict,
     ) -> list[Request]:
-        sweep_policy = getattr(self.service.bound, "review_sweep", None)
+        sweep_policy = self.service.bound.review.sweep
         if sweep_policy is None or not (offers or sweep_paths):
             return offers
         candidates = {item.key: item for item in offers}
@@ -649,7 +639,7 @@ class Reviewing(ReplayObservations):
         sweep_paths: dict[int, dict] = {}
         admissions: dict[int, dict] = {}
         selection_turns: dict[int, list[dict]] = {}
-        capture_turns = getattr(self.service.bound, "review_sweep", None) is not None
+        capture_turns = self.service.bound.review.sweep is not None
         for pr in pulls:
             upstream = selection_turns.setdefault(pr.number, []) if capture_turns else None
             gate = self._review_scope(pr, now, phase="scope", selection_turns=upstream)
@@ -976,8 +966,8 @@ class Reviewing(ReplayObservations):
                     bound = self.service.bound
                     self._turn_trace(current or pr, now, "review_offer_grant")(
                         *unavailable_offer_trace(
-                            getattr(bound, "turn_offer_chart", None) or bound.turn_chart,
-                            missing, getattr(bound, "turn_compat_chart", None),
+                            bound.review.turns.offer_chart,
+                            missing, bound.review.turns.compat_chart,
                         )
                     )
                     return {"defer": True, "reason": f"live review evidence unavailable: {exc}"[:300]}
@@ -1486,7 +1476,7 @@ class Reviewing(ReplayObservations):
         offer_inputs: dict[str, Any] | None = None,
     ) -> Continuation:
         if publication is None:
-            pin = getattr(self.service.bound, "review_continuation", None)
+            pin = self.service.bound.review.continuation
             target = getattr(self.service.bound, "target", None)
         else:
             pin, target = publication.continuation, publication.target
@@ -1626,7 +1616,7 @@ class Reviewing(ReplayObservations):
         opened: list[PullRequest] | None = None,
     ) -> tuple[bool, str | None, ForgejoMergeRebaseConflict | None]:
         pr, now = continuation.pr, continuation.now
-        landing = self.service.bound.landing_chart if self.config.trigger_bound else None
+        landing = self.service.bound.review.landing if self.config.trigger_bound else None
         protected_base = pr.base_ref in ("trunk", self.config.trusted_ref)
         protected = protected_base and landing is not None
         if protected_base and self.config.trigger_bound and continuation.offer_inputs is not None:
@@ -1878,7 +1868,7 @@ class Reviewing(ReplayObservations):
             "annotations": list(ANNOTATIONS),
         }
         bound = self.service.bound
-        policy = getattr(bound, "owner_ci_wake", None) or compatibility_owner_ci_wake()
+        policy = bound.review.owner_ci_wake
         outcome = policy.evaluate(facts)
         intent = outcome["intent"]
         if intent is None:

@@ -33,7 +33,8 @@ from firestorm.watch.policy import Decision, Policy
 from firestorm.watch.pull_checkout import pull_merges_cleanly
 from firestorm.watch.rebase import AutoRebaseResult, Rebasing, TaskCatchUp
 from firestorm.watch.review import READY_CONTEXT, REVIEW_CONTEXT, Reviewing
-from firestorm.watch.review_reactor import ReviewReactor
+from firestorm.watch.review_binding import ReviewBinding
+from firestorm.watch.review_turn import TurnPin
 from firestorm.watch.review_repair import ReviewRepairDelivery
 from firestorm.watch.review_replay import MissingReplayEvidence, shadow_replay
 from firestorm.watch.supervise import Records
@@ -138,9 +139,10 @@ class Rig:
             forge=lambda *_: self.forge,
             bound=SimpleNamespace(
                 target={"decisions": {"auto_rebase": REPLAY_REF}},
-                rule_workflow=False, turn_chart=None, turn_baseline_chart=None, review_status=None, max_repairs=None,
-                review_reactor=ReviewReactor.bind(None, {}), auto_rebase_chart=applied_chart(stock, REPLAY_REF),
-                repair_step=None, repair_policy=None, manifest_id=stock.manifest_id,
+                rule_workflow=False, review_status=None, max_repairs=None,
+                review=replace(ReviewBinding.compile(None, {}, trigger_bound=False),
+                               auto_rebase=TurnPin(REPLAY_REF, applied_chart(stock, REPLAY_REF))),
+                manifest_id=stock.manifest_id,
             ),
             offer=lambda offers, _now: self.offers.extend(offers),
             notify_review_merge=lambda _pr: None,
@@ -174,7 +176,7 @@ class Rig:
 
         async def exercise() -> None:
             pulls, _ = await self.review.observe(now, lambda: ForgejoPulls(self.forge).poll(None, now))
-            choose_held = partial(self.service.bound.review_reactor.choose, "held", allowed=["release", "wait"])
+            choose_held = partial(self.service.bound.review.reactor.choose, "held", allowed=["release", "wait"])
             await self.review.sweep(now, {}, pulls=pulls, choose_held=choose_held)
 
         asyncio.run(exercise())
@@ -473,7 +475,7 @@ def replay_path(rig: Rig, *, phase: str = "before_review") -> dict:
 
 def test_absent_direct_replay_pin_does_not_substitute_policy(tmp_path: Path) -> None:
     rig = Rig(tmp_path, observe_base=False)
-    rig.service.bound.auto_rebase_chart = None
+    rig.service.bound.review = replace(rig.service.bound.review, auto_rebase=None)
     rig.sweep()
     assert rig.remote_head(HEAD) == rig.head and not rig.events()
     assert len(rig.offers) == 1  # Only the replay protocol is absent, not ordinary review.
@@ -487,7 +489,7 @@ def hostile_after_push(pull):
         return step.classical(action = "replay", carry_approval = True)
     return assess(pull)
 """, "hostile_after_push")
-    rig.service.bound.auto_rebase_chart = pinned
+    rig.service.bound.review = replace(rig.service.bound.review, auto_rebase=TurnPin(REPLAY_REF, pinned))
     rig.sweep()
     path = replay_path(rig)
     expected = {"action": "stop", "cause": "rebased"}
@@ -522,7 +524,7 @@ def test_repeated_integration_read_refuses_live_and_shadow_without_an_offer(tmp_
 def duplicate_read(pull):
     return step.classical(action = "observe_approval")
 """, "duplicate_read")
-    rig.service.bound.auto_rebase_chart = pinned
+    rig.service.bound.review = replace(rig.service.bound.review, auto_rebase=TurnPin(REPLAY_REF, pinned))
     rig.sweep()
     path = replay_path(rig)
     assert path["outcome"] == shadow_replay(pinned, path) == {"action": "stop", "cause": "policy_refused"}
@@ -539,12 +541,12 @@ def test_direct_replay_reauthorizes_and_retries_only_confirmed_no_writes(tmp_pat
     at_final_fence, changed, pushes = False, False, []
     ci_reads = 0
     if veto == "pin":
-        rig.service.bound.auto_rebase_chart = replay_chart("""
+        rig.service.bound.review = replace(rig.service.bound.review, auto_rebase=TurnPin(REPLAY_REF, replay_chart("""
 def requires_consent(pull):
     if pull.publication and "ok-to-rebase" not in pull.labels:
         return step.done(action = "continue")
     return assess(pull)
-""", "requires_consent")
+""", "requires_consent")))
 
     def fence_once(*args):
         nonlocal at_final_fence, changed
@@ -600,7 +602,7 @@ def requires_consent(pull):
     assert len(pushes) == int(ambiguous)
     if veto != "403":
         assert path["outcome"]["action"] == "stop" and not rig.offers and not rig.forge.merged
-    assert shadow_replay(rig.service.bound.auto_rebase_chart, path) == path["outcome"]
+    assert shadow_replay(rig.service.bound.review.auto_rebase.chart, path) == path["outcome"]
 
     at_final_fence = False
     rig.forge.pulls[rig.pr.number] = replace(rig.pr, labels=("ok-to-rebase",))
@@ -631,7 +633,7 @@ def requires_consent(pull):
         git(rig.writer, "push", str(rig.remote), BASE)
         rig.pr = replace(rig.pr, base_sha=next_base)
         rig.forge.pulls[rig.pr.number] = rig.pr
-        rig.service.bound.auto_rebase_chart = None
+        rig.service.bound.review = replace(rig.service.bound.review, auto_rebase=None)
         rig.sweep(3)
         assert not rig.offers and not rig.forge.merged
         assert git(rig.remote, "rev-parse", "refs/pull/12/head") == rig.head
@@ -1319,7 +1321,7 @@ def test_delivered_conflict_repair_keeps_branch_reserved_until_its_turn_settles(
     path = replay_path(rig, phase="conflict_pickup")
     assert any(step["request"]["action"] == "replay" and step["receipt"]["outcome"] == "conflict"
                for step in path["steps"])
-    assert shadow_replay(rig.service.bound.auto_rebase_chart, path) == path["outcome"]
+    assert shadow_replay(rig.service.bound.review.auto_rebase.chart, path) == path["outcome"]
     with web.db:
         web.q.insert_event(job_id=owner, session_id=session, kind="owner_message", body=json.dumps({"command_id": key}))
 

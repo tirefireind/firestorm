@@ -88,6 +88,17 @@ class ReviewTurns:
     def scope_chart(self) -> StateChart | None:
         return self.chart(self.scope_slot)
 
+    @property
+    def offer_chart(self) -> StateChart | None:
+        return self.chart(TurnSlot.TURN) or self.scope_chart
+
+    @property
+    def compat_chart(self) -> StateChart | None:
+        return self.chart(TurnSlot.COMPAT)
+
+    def slot_for(self, phase: str) -> TurnSlot:
+        return TurnSlot.TURN if phase in {"review_offer", "review_offer_grant"} else self.scope_slot
+
 
 class ReviewTurnBinding:
     """Resolve each portion once, on first use, so slot diagnostics retain their order."""

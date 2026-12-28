@@ -40,7 +40,6 @@ from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.follow import conflict_phase
 from firestorm.bundles.personas import SavedGraphBundle
 from firestorm.bundles.prompt_fragments import actor_prompt_environment
-from firestorm.bundles.repair import DEFAULT_VERDICT, RepairPolicy
 from firestorm.bundles.rule_graph import RuleGraph
 from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.agent import (
@@ -101,13 +100,10 @@ from firestorm.watch.efficacy import SamplingPolicy
 from firestorm.watch.lifecycle import remove_scratch_tree, seconds
 from firestorm.watch.mend import Mending
 from firestorm.watch.mend_policy import bind_mend_turn
-from firestorm.watch.owner_ci_wake import OwnerCIWakePolicy
 from firestorm.watch.pull_hold import VisiblePullHold
 from firestorm.watch.review import CIRCUIT_PAUSE_DETAIL, Reviewing
-from firestorm.watch.review_continuation import ContinuationPolicy
 from firestorm.watch.review_reactor import REACTOR, ReactorDecision, ReactorError, ReviewReactor
-from firestorm.watch.review_sweep import SWEEP, ReviewSweep
-from firestorm.watch.review_turn import ReviewTurnBinding, ReviewTurns, TurnSlot
+from firestorm.watch.review_binding import ReviewBinding
 from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.sources import EventSource
 from firestorm.watch.supervise import HEAD, Supervising
@@ -186,21 +182,10 @@ class Bound:
     bundle: Any = None
     rules: PinnedRules | None = None
     efficacy_policy: SamplingPolicy = field(default_factory=SamplingPolicy)
-    review_turns: ReviewTurns | None = None
+    review: ReviewBinding | None = None
+    # Non-review source turns and linked review selectors have separate lifetimes.
     turn_chart: StateChart | None = None
-    turn_offer_chart: StateChart | None = None
-    turn_baseline_chart: StateChart | None = None
-    turn_compat_chart: StateChart | None = None
-    review_sweep: ReviewSweep | None = None
-    auto_rebase_chart: StateChart | None = None
-    landing_chart: StateChart | None = None
-    review_continuation: ContinuationPolicy | None = None
-    review_reactor: ReviewReactor | None = None
-    owner_ci_wake: OwnerCIWakePolicy | None = None
     review_verdicts: Callable[..., Any] | None = None
-    on_review_verdict: RepairPolicy | None = None
-    repair_step: dict[str, str] | None = None
-    repair_policy: RepairPolicy | None = None
     rebase_conflict_phase: dict[str, str] | None = None
     skills: dict[str, tuple[Path, ...]] = field(default_factory=dict)
     #: The applied bundles this revision was bound against: a new one rebinds.
@@ -534,49 +519,16 @@ class WatchService:
             policy_target = found["target"] if found else {}
         rules = PinnedRules(found["bundle"]) if found else None
         decisions = policy_target.get("decisions", {})
-        review_decisions = decisions if config.kind == REVIEW else {}
-        review_turns = ReviewTurnBinding(review_decisions, rules).resolved() if config.kind == REVIEW else None
-        if review_turns is not None:
-            turn_chart = review_turns.scope_chart
-            turn_baseline_chart = review_turns.chart(TurnSlot.BASELINE)
-            turn_offer_chart = (
-                review_turns.chart(TurnSlot.TURN)
-                if review_turns.scope_slot is TurnSlot.BASELINE and review_turns.turn is not review_turns.baseline
-                else None
-            )
-            turn_compat_chart = review_turns.chart(TurnSlot.COMPAT)
-        else:
-            turn = decisions.get("turn")
-            turn_chart = rules.decision(turn) if turn else None
-            turn_baseline_chart = turn_offer_chart = turn_compat_chart = None
+        review = (
+            ReviewBinding.compile(rules, policy_target, trigger_bound=config.trigger_bound)
+            if config.kind == REVIEW else None
+        )
+        turn = decisions.get("turn") if review is None else None
+        turn_chart = rules.decision(turn) if turn else None
         if config.kind in {MEND, LEDGER, SUPERVISE}:
             turn_chart = bind_mend_turn(turn_chart)
-        sweep = review_decisions.get(SWEEP)
-        review_sweep = ReviewSweep(found["bundle"], sweep) if sweep else None
-        replay = review_decisions.get("auto_rebase")
-        auto_rebase_chart = rules.decision(replay) if replay else None
-        if auto_rebase_chart is not None and auto_rebase_chart.arity != 1:
-            raise ValueError("a pinned auto_rebase must decide on one facts record")
-        if turn_compat_chart is not None and (
-            turn_compat_chart.arity != 3 or not {"observe_review", "admit_offer"}.issubset(turn_compat_chart.entries)
-        ):
-            raise ValueError("a pinned review turn_compat must support v2 observation and admission")
-        landing = (
-            policy_target.get("decisions", {}).get("landing")
-            if config.kind == REVIEW and config.trigger_bound
-            else None
-        )
-        landing_chart = rules.decision(landing) if landing else None
-        review_verdicts = rebase_conflict_phase = on_review_verdict = None
-        repair_step = None
+        review_verdicts = rebase_conflict_phase = None
         if found:
-            if config.kind == REVIEW:
-                attrs = found["target"]["attr"]
-                route = attrs.get("on_verdict")
-                repair_step = attrs.get("repair_step")
-                # Before repair_step, stock routes used trunk's compatibility policy.
-                if route and (repair_step or route != DEFAULT_VERDICT):
-                    on_review_verdict = RepairPolicy(found["bundle"], route, "verdict")
             review_ref = (found["target"]["attr"].get("review_ref") or {}).get("ref")
             reviewer = found["targets"].get(review_ref, {})
             if select := reviewer.get("decisions", {}).get("verdicts_at_head"):
@@ -614,25 +566,9 @@ class WatchService:
             bundle=bundle,
             rules=rules,
             efficacy_policy=SamplingPolicy(found["bundle"], found["efficacy_decisions"]) if found else SamplingPolicy(),
-            review_turns=review_turns,
+            review=review,
             turn_chart=turn_chart,
-            turn_offer_chart=turn_offer_chart,
-            turn_baseline_chart=turn_baseline_chart,
-            turn_compat_chart=turn_compat_chart,
-            review_sweep=review_sweep,
-            landing_chart=landing_chart,
-            auto_rebase_chart=auto_rebase_chart,
-            review_continuation=ContinuationPolicy.bind(found["bundle"] if found else None, policy_target)
-            if config.kind == REVIEW
-            else None,
-            review_reactor=ReviewReactor.bind(found["bundle"] if found else None, policy_target)
-            if config.kind == REVIEW else None,
-            owner_ci_wake=OwnerCIWakePolicy.bind(found["bundle"] if found else None, policy_target)
-            if config.kind == REVIEW else None,
             review_verdicts=review_verdicts,
-            on_review_verdict=on_review_verdict,
-            repair_step=repair_step,
-            repair_policy=RepairPolicy(found["bundle"], repair_step, "step") if repair_step else None,
             rebase_conflict_phase=rebase_conflict_phase,
             skills=skills,
             bundles=seen,
@@ -784,7 +720,7 @@ class WatchService:
                     # Before the sweep, so it reads the turn a release just changed.
                     if reviewing:
                         choose = partial(
-                            self._review_choice, now, result, self.bound.review_reactor, "held", allowed=["release", "wait"]
+                            self._review_choice, now, result, self.bound.review.reactor, "held", allowed=["release", "wait"]
                         )
                         released = self.work.release(now, choose)
                     else:
@@ -874,7 +810,7 @@ class WatchService:
         allocation_changed: bool,
         bundle_changed: bool,
     ) -> tuple[str | None, tuple[str, ...], frozenset[int], list[PullRequest] | None, Exception | None]:
-        reactor = self.bound.review_reactor
+        reactor = self.bound.review.reactor
         pending = self.web_store.watch_triggers(self.job_id)
         try:
             decision = self._review_decision(

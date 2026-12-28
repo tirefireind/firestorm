@@ -1181,7 +1181,7 @@ storm.apply([storm.flowset(name = "reviews", flows = [target], triggers = [trigg
     assert not rig.runners.launched
     assert not rig.forgejo.posted
     if variant == "compat":
-        assert watch.bound.turn_chart is None
+        assert watch.bound.review.turns.scope_chart is None
         rows = watch.store.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
         receipts = {
             row.id: json.loads(row.observation_json)

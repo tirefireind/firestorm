@@ -226,7 +226,7 @@ class HostAutoRebase:
                 pr,
                 now=now,
                 policy=review.config.policy,
-                chart=bound.turn_chart,
+                chart=bound.review.turns.scope_chart,
             )
             is None
         )

@@ -1221,7 +1221,7 @@ def test_review_watch_binds_auto_rebase_opt_in(tmp_path: Path) -> None:
     rig, watch = _merge_watch(tmp_path, auto_rebase=True)
     rig.tick(0, service=watch)
     assert watch.config.auto_rebase_bases == (INTEGRATION,)
-    assert watch.bound.auto_rebase_chart.name == "auto_rebase_v1"
+    assert watch.bound.review.auto_rebase.chart.name == "auto_rebase_v1"
 
 
 def _merge_pull(number: int, **changes):
@@ -2405,7 +2405,7 @@ def test_supervisor_and_review_watch_agree_on_carried_approvals(
     rig.forgejo.pulls[original.number] = original
     rig.tick(10, service=watch)
     if applied_before_upgrade:
-        assert json.loads(watch.bound.turn_chart.definition)["source"] == previous_turn.read_text()
+        assert json.loads(watch.bound.review.turns.scope_chart.definition)["source"] == previous_turn.read_text()
     rig.tick(311, service=watch)
     [launch] = [launch for launch in rig.runners.launched if launch["role"] == "critic"]
     if panel:
@@ -3511,9 +3511,9 @@ policy = storm.machine(name = "policy", entry = observe, args = [dict, dict], de
     ref = {"kind": "machine_ref", "label": ":policy.star", "name": "policy"}
     watch.bound = replace(watch.bound,
         target={**watch.bound.target, "invoked_from": "watch", "declared_scope": None},
-        turn_chart=turn,
-        review_turns=ReviewTurns(turn=TurnPin(ref, turn), compat=watch.bound.review_turns.compat),
-        landing_chart=None)
+        review=replace(watch.bound.review,
+            turns=ReviewTurns(turn=TurnPin(ref, turn), compat=watch.bound.review.turns.compat),
+            landing=None))
     result = rig.tick(0, watch)
     assert result["sweep"]["error"] is None, result
     rows = rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat()).fetchall()
