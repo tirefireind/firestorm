@@ -1501,7 +1501,7 @@
    "args": {
     "bounded": {
      "default": false,
-     "doc": "delegate a finite assignment; the helper calls finish and retires once safely idle",
+     "doc": "only for implementer or investigate conversations, not for prime storms; a bounded helper calls finish and retires once safely idle",
      "mandatory": false,
      "type": "bool"
     },

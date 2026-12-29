@@ -805,6 +805,30 @@ def test_summit_is_rejected_for_agent_delegation(tmp_path: Path) -> None:
     assert not rig.web.conversations()
 
 
+def test_bounded_start_requires_an_apex_delegator(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    with pytest.raises(ValueError, match="^bounded completion requires a conversation delegated by Apex$"):
+        commands.create_agent(rig.web, task="Finish the adapter.", mode="implementer", started_by=None, bounded=True)
+
+
+def test_apex_can_start_a_prime_storm_only_without_bounded(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    apex = commands.create_agent(rig.web, task="Supervise.", mode="summit")["job_id"]
+    assert commands.job_settings(rig.web, apex).apex
+    task = "Drive the adapter migration."
+    with pytest.raises(ValueError) as error:
+        commands.create_agent(rig.web, task=task, mode="prime", started_by=apex, parent_job_id=apex, bounded=True)
+    assert str(error.value) == (
+        "bounded=True is not supported for mode='prime'; use it only with bounded conversation modes "
+        "(implementer, investigate). Omit bounded when starting this storm."
+    )
+
+    made = commands.create_agent(rig.web, task=task, mode="prime", started_by=apex, parent_job_id=apex)
+    assert made["kind"] == "storm"
+    assert made["job_id"].startswith("sv-")
+    assert rig.web.job(made["job_id"])
+
+
 @pytest.mark.parametrize(
     "provenance",
     [

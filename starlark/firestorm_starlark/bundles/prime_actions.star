@@ -375,7 +375,7 @@ PRIME_ACTIONS = [
     _runtime_action("start_conversation", _start_conversation_impl, doc = "the director's apex session only: start a conversation, delegate a bounded helper, or start a prime storm", args = {
         "mode": attr.string(mandatory = True, values = _LIMITS["START_CONVERSATION_MODES"], kind = "mode", doc = "conversation or storm mode; use investigate for read-only helpers (summit is director-started only)"),
         "task": _goal("opening task or prompt for the conversation/storm"),
-        "bounded": attr.bool(doc = "delegate a finite assignment; the helper calls finish and retires once safely idle"),
+        "bounded": attr.bool(doc = "only for implementer or investigate conversations, not for prime storms; a bounded helper calls finish and retires once safely idle"),
         "project": _line("repository owner/name, defaulting to this session's project", mandatory = False),
         "model": _line("optional provider/model override for the conversation", mandatory = False),
         "readable": attr.string_list(doc = "additional readable host paths", max_len = 16, pattern = "(/.*|~(/.*)?)", kind = "paths"),

@@ -832,8 +832,14 @@ def create_agent(
     delegated = bool(started_by or parent_job_id or bounded)
     if delegated:
         _check_delegated_mode(mode)
-    if bounded and (not started_by or not policy.bounded):
+    if bounded and not started_by:
         raise ValueError("bounded completion requires a conversation delegated by Apex")
+    if bounded and not policy.bounded:
+        bounded_modes = ", ".join(candidate for candidate in modes if conversation_policy(candidate).bounded)
+        raise ValueError(
+            f"bounded=True is not supported for mode={mode!r}; use it only with bounded conversation modes "
+            f"({bounded_modes}). Omit bounded when starting this {policy.kind}."
+        )
     if policy.text_only and (readable or template is not None):
         raise ValueError("a text-only session cannot take extra paths or a storm template")
     if len(task) > MAX_GOAL:
