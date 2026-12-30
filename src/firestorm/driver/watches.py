@@ -20,9 +20,9 @@ from firestorm.runtime.pi_credentials import Stamp, auth_path, credential_stamp
 from firestorm.store import Store, dispatched
 from firestorm.storms import ARCHIVED, DONE, HELD, STOPPED
 from firestorm.watch.audit import SLOT
-from firestorm.watch.config import WatchConfig
+from firestorm.watch.config import INGRESS_TRIGGER_PREFIX, REVIEW, WatchConfig
 from firestorm.watch.scheduler import Request, Scheduler
-from firestorm.watch.service import WatchService
+from firestorm.watch.service import SweepContinuation, WatchService
 
 _TERMINAL = (DONE, STOPPED, ARCHIVED)
 _TERMINAL_RECOVERY_PER_TICK = 8
@@ -45,10 +45,12 @@ def needs_watch(job: Any, triggered: set[str]) -> bool:
     )
 
 
-async def sweep(service: WatchService) -> dict[str, Any] | None:
+async def sweep(
+    service: WatchService, *, run: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, Any] | None:
     """The same logging and error containment in continuous and single-pass mode."""
     try:
-        result = await service.run_once()
+        result = await (run or service.run_once)()
         if result["collected"] or result["sweep"]:
             print(json.dumps({"watch": service.job_id, **result}), flush=True)
     except Exception as exc:  # noqa: BLE001 -- source failures must not stop other watches
@@ -124,12 +126,15 @@ class _Update:
     observed_at: datetime
     cleaned: tuple[str, str | None] | None
     wake: bool
+    sweep_prepared: bool
 
 
 @dataclass(frozen=True)
 class _Admission:
     snapshot: _Snapshot
     result: dict[str, Any] | bool
+    withdraw_offers: bool
+    sweep_prepared: bool
 
 
 class _Worker:
@@ -156,7 +161,8 @@ class _Worker:
         self.state: str | None = None
         self.pending: Future[_Update | _Admission] | None = None
         self.starting: Request | None = None
-        self.sweep_after_defer = False
+        self.sweep_before_grant = False
+        self.sweep_prepared = False
         self.sweep_triggers: set[str] = set()
         self.yielding: str | None = None
         self.failed_yields: set[str] = set()
@@ -171,6 +177,7 @@ class _Worker:
         with ExitStack() as resources, asyncio.Runner(loop_factory=lambda: self.loop) as runner:
             self.resources = resources
             self.service: WatchService | None = None
+            self.resume_sweep: SweepContinuation | None = None
             self.local = Scheduler()
 
             async def serve() -> None:
@@ -187,10 +194,13 @@ class _Worker:
 
     def kick(self, keys: set[str], now: datetime, triggers: set[str]) -> None:
         assert self.pending is None
-        self.sweep_triggers = triggers
+        if not self.sweep_prepared:
+            self.sweep_triggers = triggers  # Resuming a prepared sweep doesn't observe newly arrived triggers.
         self.failed_yields.clear()
         feedback, self.feedback = self.feedback, []
-        self._queue(self._sweep(keys, feedback, now, self.snapshot, self.cleaned))
+        self._queue(self._sweep(
+            keys, feedback, now, self.snapshot, self.cleaned, allow_checkpoint=not self.sweep_before_grant,
+        ))
 
     async def _sweep(
         self,
@@ -199,6 +209,8 @@ class _Worker:
         now: datetime,
         previous: _Snapshot,
         previous_cleaned: tuple[str, str | None] | None,
+        *,
+        allow_checkpoint: bool,
     ) -> _Update:
         if self.service is None:
             with ExitStack() as opening:
@@ -210,7 +222,16 @@ class _Worker:
         self.local.waiting = {key: req for key, req in self.local.waiting.items() if req.key in keys}
         before = tuple(self.local.waiting.values())
         job = service.web_store.job(self.job_id) or {}
-        result = await sweep(service)
+        resume, self.resume_sweep = self.resume_sweep, None
+        if resume is not None:
+            result = await sweep(service, run=partial(resume, now))
+        elif allow_checkpoint and previous.bound is not None and previous.config.kind == REVIEW and keys:
+            def checkpoint(continuation: SweepContinuation) -> None:
+                self.resume_sweep = continuation
+
+            result = await sweep(service, run=partial(service.run_once, checkpoint=checkpoint))
+        else:
+            result = await sweep(service)
         ok = result is not None
         snapshot = _Snapshot.read(service)
         after = tuple(self.local.waiting.values())
@@ -229,8 +250,9 @@ class _Worker:
             or snapshot != previous
             or cleaned != previous_cleaned
             or bool(result and result.get("agent_wakes_fired"))
+            or self.resume_sweep is not None
         )
-        return _Update(snapshot, offers, now, cleaned, wake)
+        return _Update(snapshot, offers, now, cleaned, wake, self.resume_sweep is not None)
 
     def _queue(self, call: Coroutine[Any, Any, _Update | _Admission]) -> None:
         self.pending = asyncio.run_coroutine_threadsafe(call, self.loop)
@@ -246,7 +268,10 @@ class _Worker:
         if isinstance(update, _Update):
             ready = update.wake
         else:
-            ready = update.result is True or isinstance(update.result, dict) and update.result.get("activation_id")
+            ready = (
+                update.sweep_prepared or update.withdraw_offers or update.result is True
+                or isinstance(update.result, dict) and update.result.get("activation_id")
+            )
         if ready and self.wake is not None:
             self.wake()
 
@@ -266,16 +291,22 @@ class _Worker:
         self.snapshot = update.snapshot
         if isinstance(update, _Admission):
             self.cleaned = None
+            outcome = None
             if starting is not None:
                 assert isinstance(update.result, dict)
                 # An offer that deferred must give its source a sweep before any
                 # more admission callbacks can take over this worker.
-                self.sweep_after_defer = bool(update.result.get("defer"))
-                return scheduler.finish_start(scheduler.waiting[(self.job_id, starting.key)], update.result)
+                self.sweep_before_grant |= bool(update.result.get("defer"))
+                outcome = scheduler.finish_start(scheduler.waiting[(self.job_id, starting.key)], update.result)
+            if update.withdraw_offers:
+                scheduler.withdraw(self.job_id)
+                self.sweep_before_grant = True
             if yielding is not None and update.result is not True:
                 self.failed_yields.add(yielding)
+            return outcome
         else:
-            self.sweep_after_defer = False
+            self.sweep_before_grant = False
+            self.sweep_prepared = update.sweep_prepared
             self.cleaned = update.cleaned
             if update.offers is not None:
                 scheduler.offer(self.job_id, [self._proxy(request) for request in update.offers], update.observed_at)
@@ -286,11 +317,17 @@ class _Worker:
 
         async def invoke() -> _Admission:
             assert self.service is not None
+            binding = self.service.bound
             try:
                 result = await call()
             except Exception as exc:  # noqa: BLE001 -- publish ownership even after a partial start.
                 result = {"activation_id": None, "reason": f"could not run admission callback: {exc}"[:300]}
-            return _Admission(_Snapshot.read(self.service), result)
+            rebound = self.service.bound is not binding
+            if rebound:
+                # A grant cannot authorize replacement offers. Invalidate both
+                # queues now, even if the next sweep doesn't produce any.
+                self.local.withdraw(self.job_id)
+            return _Admission(_Snapshot.read(self.service), result, rebound, self.resume_sweep is not None)
 
         self._queue(invoke())
 
@@ -301,6 +338,10 @@ class _Worker:
                 state = (self.service.web_store.job(self.job_id) or {}).get("state")
                 if state is None or state in HELD or (state == DONE and self.service.conversation is not None):
                     return {"activation_id": None, "reason": "its job is not running"}
+                if self.resume_sweep is not None:
+                    bound = self.service.bound
+                    if self.service.refresh(now) or self.service.bound is not bound:
+                        return {"defer": True, "reason": "review binding changed before grant"}
                 result = await request.start(slot, now)
                 assert result is not None  # Only the dispatcher proxy defers to a watch thread.
                 return result
@@ -425,32 +466,32 @@ class WatchDispatch:
                 worker = self.workers[job_id] = _Worker(job_id, self.make_service, self.web, self.dispatch, self.wake)
             worker.state = job.state
 
-    def _pending_trigger_ids(self) -> dict[str, set[str]]:
-        pending: dict[str, set[str]] = {}
-        for row in self.web.wq.pending_watch_trigger_ids().fetchall():
-            pending.setdefault(row.watch_id, set()).add(row.id)
+    def _pending_triggers(self) -> dict[str, dict[str, bool]]:
+        """Map each pending trigger ID to whether it is a native observation hint."""
+        pending: dict[str, dict[str, bool]] = {}
+        for row in self.web.wq.pending_watch_trigger_sources():
+            pending.setdefault(row.watch_id, {})[row.id] = row.source.startswith(INGRESS_TRIGGER_PREFIX)
         return pending
 
     def kick(self, now: datetime) -> None:
-        triggers = self._pending_trigger_ids()
+        triggers = self._pending_triggers()
         pending: dict[str, set[str]] = {}
         for job_id, key in self.scheduler.waiting:
             pending.setdefault(job_id, set()).add(key)
         for job_id, worker in self.workers.items():
             if worker.pending is None:
-                worker.kick(pending.get(job_id, set()), now, triggers.get(job_id, set()))
+                worker.kick(pending.get(job_id, set()), now, set(triggers.get(job_id, {})))
 
     async def grant(self) -> list[dict[str, Any]]:
-        # Ingress can enqueue triggers after refresh(). Give each new trigger
-        # a sweep, but don't require that the reactor actually consume it.
-        triggers = self._pending_trigger_ids()
-        busy = {
-            job_id
-            for job_id, worker in self.workers.items()
-            if worker.pending is not None
-            or worker.sweep_after_defer
-            or triggers.get(job_id, set()) - worker.sweep_triggers
-        }
+        triggers = self._pending_triggers()
+        busy = set()
+        for job_id, worker in self.workers.items():
+            fresh = [native for tid, native in triggers.get(job_id, {}).items() if tid not in worker.sweep_triggers]
+            if (
+                worker.pending is not None or worker.sweep_before_grant
+                or fresh and (not worker.sweep_prepared or not all(fresh))
+            ):
+                busy.add(job_id)
         held = {
             job_id for job_id, job in self.jobs.items() if job.state in HELD or job.state == DONE and job.conversation
         }
@@ -465,6 +506,10 @@ class WatchDispatch:
             recovering_slots=recovering_slots,
             starting=[worker.starting for worker in self.workers.values() if worker.starting is not None],
         )
+        # Before resumption, each non-deferred callback consumes one offer from
+        # a finite queue that this worker cannot replenish. A later grant can
+        # fill another free slot or skip a stale refusal. kick() resumes the
+        # sweep as soon as no callback was submitted (capacity, defer or fence).
         admitted, self.admitted = self.admitted, []
         return admitted
 

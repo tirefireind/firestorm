@@ -7,6 +7,7 @@ import asyncio
 import json
 import subprocess
 from contextlib import ExitStack, closing
+from dataclasses import replace
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -16,16 +17,18 @@ from typing import Any
 
 import pytest
 from job_fixtures import review_graph, review_source, seed_graph_job
-from watch_rig import NOW, FakeCheckout, FakeForgejo, Runners, pull
+from watch_rig import NOW, FakeCheckout, FakeForgejo, Runners, pull, sha
 
 from firestorm.driver import main
 from firestorm.driver.scheduler import DispatchStore
 from firestorm.driver.watches import WatchDispatch
+from firestorm.plugins.forgejo import ForgejoError
 from firestorm.runtime.runner_client import DriverClient
 from firestorm.runtime.runner_host import RunnerHost
 from firestorm.store import Store
 from firestorm.watch import commands
 from firestorm.watch.audit import SLOT, ResourceAudit
+from firestorm.watch.review import Reviewing
 from firestorm.watch.scheduler import Request, Scheduler
 from firestorm.watch.service import WatchService
 from firestorm.watch.spare_search import SpareSearches
@@ -464,7 +467,7 @@ def test_a_trigger_left_pending_by_a_review_sweep_does_not_block_admission(
         rig = Rig(tmp_path, stack)
         job = rig.review("review", 10)
         # Model a reactor that leaves the trigger pending but still offers a review.
-        monkeypatch.setattr(WatchService, "_take_review_triggers", lambda *args: frozenset())
+        monkeypatch.setattr(WatchService, "_take_review_triggers", lambda *args, **kwargs: (frozenset(), ()))
 
         async def run() -> None:
             try:
@@ -481,6 +484,222 @@ def test_a_trigger_left_pending_by_a_review_sweep_does_not_block_admission(
                 rig.dispatch.kick(NOW)
                 await rig.finish_pass(job)
                 assert [t["id"] for t in rig.web.watch_triggers(job)] == [trigger]
+                assert (await rig.admit(job))["activation_id"]
+            finally:
+                await rig.dispatch.close()
+
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("native_trigger, late_source", [
+    (False, "ingress:pull_request_rejected"),
+    (True, "ingress:pull_request_rejected"),
+    (True, "api"),
+])
+def test_freed_review_slot_admits_before_a_prepared_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_trigger: bool, late_source: str,
+) -> None:
+    sweeps = []
+    original = Reviewing.sweep
+
+    async def observe_sweep(self, now, summary, **kwargs):
+        sweeps.append(summary["reason"])
+        return await original(self, now, summary, **kwargs)
+
+    monkeypatch.setattr(Reviewing, "sweep", observe_sweep)
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = rig.review("review", 10)
+        forge = rig.review_forges[job]
+        forge.pulls.update({number: pull(number) for number in (11, 12, 13)})
+        rig.scheduler.record = partial(main.record_queue, rig.store.watches)
+
+        async def run() -> None:
+            try:
+                rig.dispatch.refresh()
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                for _ in range(3):
+                    await rig.dispatch.grant()
+                    await rig.finish_pass(job)
+                await rig.dispatch.grant()
+                [queued] = rig.store.watches.q.scheduler_requests().fetchall()
+                assert queued.item == "pr:13" and queued.held == "no free slot"
+                case = next(case for case in rig.store.watches.running(job) if case.pr == 10)
+                rig.web.record_pr_review(
+                    command_id="reject", activation_id=case.activation_id, pr=10, head_sha=case.head_sha,
+                    verdict="request_changes", body="A blocking finding.", summary="Needs changes.", checks=[],
+                )
+                initial_ids = []
+                if native_trigger:
+                    # Already pending when the worker enters collection, not
+                    # merely a webhook arriving after the slow sweep finished.
+                    trigger = rig.web.submit_watch_trigger(job, source="ingress:pull_request_rejected", retry=[10])
+                    initial_ids.append(trigger["trigger_id"])
+                assert await rig.dispatch.grant() == []
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert rig.store.watches.case(case.activation_id).state == "posted"
+                assert sweeps == ["startup"]  # The slot is visible before the selected sweep starts.
+                assert [t["id"] for t in rig.web.watch_triggers(job)] == initial_ids
+
+                # A late native hint can wait; an operator trigger must get
+                # its own pass before any old offer is allowed to launch.
+                late = rig.web.submit_watch_trigger(job, source=late_source, retry=[11])
+                if late_source == "api":
+                    assert await rig.dispatch.grant() == []
+                    assert rig.dispatch.workers[job].pending is None
+                else:
+                    started = await rig.admit(job)
+                    assert rig.store.watches.case(started["activation_id"]).pr == 13
+                assert sweeps == ["startup"]
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert sweeps == ["startup", "trigger:ingress:pull_request_rejected" if native_trigger else "slot_freed"]
+                assert [t["id"] for t in rig.web.watch_triggers(job)] == [late["trigger_id"]]
+                if late_source == "api":
+                    assert await rig.dispatch.grant() == []
+                    assert rig.dispatch.workers[job].pending is None
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert not rig.web.watch_triggers(job)  # Late hints were not swallowed by resumption.
+            finally:
+                await rig.dispatch.close()
+
+        asyncio.run(run())
+
+
+def test_prepared_sweep_skips_a_stale_offer_and_fills_two_freed_slots(tmp_path: Path) -> None:
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = rig.review("review", 10)
+        forge = rig.review_forges[job]
+        forge.pulls.update({number: pull(number) for number in range(11, 16)})
+
+        async def run() -> None:
+            try:
+                rig.dispatch.refresh()
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                for _ in range(3):
+                    await rig.dispatch.grant()
+                    await rig.finish_pass(job)
+                await rig.dispatch.grant()
+                for case in rig.store.watches.running(job):
+                    if case.pr in {10, 11}:
+                        rig.web.record_pr_review(
+                            command_id=f"reject:{case.pr}", activation_id=case.activation_id, pr=case.pr,
+                            head_sha=case.head_sha, verdict="request_changes", body="A blocking finding.",
+                            summary="Needs changes.", checks=[],
+                        )
+                hint = rig.web.submit_watch_trigger(job, source="ingress:pull_request_rejected", retry=[10, 11])
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert rig.dispatch.workers[job].sweep_prepared
+                forge.pulls[13] = replace(forge.pulls[13], head_sha=sha(313))
+
+                assert await rig.dispatch.grant() == []
+                await rig.finish_pass(job)
+                [stale] = await rig.dispatch.grant()
+                assert stale["key"] == "pr:13" and stale["activation_id"] is None
+                for number in (14, 15):
+                    # Just as in the main loop, a submitted grant owns the worker;
+                    # kick cannot start its selected sweep while that grant is pending.
+                    rig.dispatch.kick(NOW)
+                    await rig.finish_pass(job)
+                    [started] = await rig.dispatch.grant()
+                    assert started["key"] == f"pr:{number}" and started["activation_id"]
+                    assert [row["id"] for row in rig.web.watch_triggers(job)] == [hint["trigger_id"]]
+                assert len(rig.store.watches.running(job)) == 3
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert not rig.web.watch_triggers(job)
+            finally:
+                await rig.dispatch.close()
+
+        asyncio.run(run())
+
+
+def test_checkpoint_rebind_withdraws_dispatch_offers_even_if_resumed_sweep_fails(tmp_path: Path) -> None:
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = rig.review("review", 10)
+        forge = rig.review_forges[job]
+        forge.pulls.update({number: pull(number) for number in (11, 12, 13, 14)})
+
+        async def run() -> None:
+            try:
+                rig.dispatch.refresh()
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                for _ in range(3):
+                    await rig.dispatch.grant()
+                    await rig.finish_pass(job)
+                await rig.dispatch.grant()
+                case = next(case for case in rig.store.watches.running(job) if case.pr == 10)
+                rig.web.record_pr_review(
+                    command_id="reject", activation_id=case.activation_id, pr=case.pr, head_sha=case.head_sha,
+                    verdict="request_changes", body="A blocking finding.", summary="Needs changes.", checks=[],
+                )
+                rig.web.submit_watch_trigger(job, source="ingress:pull_request_rejected", retry=[10])
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                worker = rig.dispatch.workers[job]
+                assert worker.sweep_prepared
+                assert set(rig.scheduler.waiting) == {(job, "pr:13"), (job, "pr:14")}
+                current = rig.web.graph_bundle(job)
+                rig.web.add_graph_bundle(
+                    job, expected_revision=current.revision, actor_refs=current.actor_refs,
+                    source=review_graph(review_source(slots=4), name=job), note="new binding",
+                )
+
+                assert await rig.dispatch.grant() == []
+                await rig.finish_pass(job)
+                assert worker.config.slots == 4
+                assert not rig.scheduler.waiting
+
+                def unavailable():
+                    raise ForgejoError("temporarily unavailable", status=503)
+
+                forge.open_pulls = unavailable
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert worker.free_slots()
+                assert await rig.dispatch.grant() == []
+                assert worker.pending is None and not rig.scheduler.waiting
+                assert len(rig.runners.launched) == 3
+            finally:
+                await rig.dispatch.close()
+
+        asyncio.run(run())
+
+
+def test_deferred_review_grant_requires_a_sweep_not_another_checkpoint(tmp_path: Path) -> None:
+    with ExitStack() as stack:
+        rig = Rig(tmp_path, stack)
+        job = rig.review("review", 10)
+        forge = rig.review_forges[job]
+        original_pull = forge.pull
+
+        def unavailable(_number):
+            raise ForgejoError("temporarily unavailable", status=503)
+
+        async def run() -> None:
+            try:
+                rig.dispatch.refresh()
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                forge.pull = unavailable
+                assert await rig.dispatch.grant() == []
+                await rig.finish_pass(job)
+                assert rig.dispatch.workers[job].sweep_before_grant
+                forge.pull = original_pull
+                rig.web.submit_watch_trigger(job, source="ingress:pull_request", retry=[10])
+
+                rig.dispatch.kick(NOW)
+                await rig.finish_pass(job)
+                assert not rig.dispatch.workers[job].sweep_prepared
+                assert not rig.web.watch_triggers(job)
                 assert (await rig.admit(job))["activation_id"]
             finally:
                 await rig.dispatch.close()

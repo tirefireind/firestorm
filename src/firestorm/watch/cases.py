@@ -525,6 +525,7 @@ class WatchStore:
         detail: str = "",
         cancellation_reason: str | None = None,
         pr_detail: dict[str, Any] | None = None,
+        superseded_verdict: bool = False,
     ) -> bool:
         if state not in CRITIC_SETTLEMENT_STATES | {"reported", "awaiting_ci", "expired", "completed"}:
             raise ValueError("invalid terminal case state")
@@ -554,7 +555,53 @@ class WatchStore:
                     terminal=state not in {"held", "awaiting_ci"},
                     force=True,
                 )
+                if not self.q.review_run_future(activation_id=activation_id):
+                    self._settle_observation(
+                        case.watch_id, case.pr, case.head_sha, state, verdict, detail, stamp,
+                        superseded_verdict=superseded_verdict,
+                    )
             return changed
+
+    def settle_review_run(
+        self, run_id: str, state: str, result: Any, *, now: datetime, verdict: str | None = None,
+        detail: str = "", superseded_verdict: bool = False,
+    ) -> None:
+        """Settle the enclosing run and live turn in the caller's dispatch transaction."""
+        run = self.q.review_run_by_id(id=run_id)
+        if run and self.q.finish_review_run(id=run_id, state=state, result_json=json.dumps(result)):
+            self._settle_observation(
+                run.watch_id, run.pr, run.head_sha, state, verdict, detail, _stamp(now),
+                superseded_verdict=superseded_verdict,
+            )
+
+    def _settle_observation(
+        self, watch_id: str, pr: int, head_sha: str, state: str, verdict: str | None, detail: str, stamp: str,
+        *, superseded_verdict: bool,
+    ) -> None:
+        # A settlement is a host fact, not a policy observation or an offer. The
+        # next sweep still evaluates policy, owner routing and landing live.
+        if state == "posted" and superseded_verdict:
+            turn, reason = "director", "review posted; current verdict needs verification"
+        elif state == "posted" and verdict == "approve":
+            turn, reason = "director", "approved at head"
+        elif state == "posted" and verdict == "request_changes":
+            turn, reason = "author", "changes requested at head"
+        elif state == "needs_decision":
+            turn, reason = "director", "owner decision required"
+        elif state in {"held", "duplicate_finding", "dry_run", "withheld", "no_verdict", "publication_unresolved"}:
+            turn, reason = "director", detail or state.replace("_", " ")
+        elif state in {"failed", "expired", "stale"}:
+            turn, reason = REVIEWER, f"review {state}; awaiting a fresh review decision"
+        elif state == "done":
+            turn, reason = "director", "review workflow completed without a verdict"
+        else:
+            return
+        if self.q.settle_review_observation(
+            watch_id=watch_id, pr=pr, head_sha=head_sha, turn=turn, reason=reason[:300], at=stamp,
+        ):
+            self._pipeline_wait(watch_id, f"pr:{pr}", "review_wait" if turn == REVIEWER else None, stamp)
+            # Don't advance review_turn's policy transition here. In particular,
+            # a director projection is not a receipt that the owner was woken.
 
     def held(self, watch_id: str) -> list[WatchCase]:
         return self.q.held_cases(watch_id=watch_id).fetchall()
@@ -569,6 +616,7 @@ class WatchStore:
         review_url: str | None = None,
         detail: str = "",
         pr_detail: dict[str, Any] | None = None,
+        superseded_verdict: bool = False,
     ) -> bool:
         if state not in CRITIC_SETTLEMENT_STATES | {"awaiting_ci"}:
             raise ValueError("invalid state for a held verdict")
@@ -596,6 +644,11 @@ class WatchStore:
                     stamp,
                     terminal=state not in {"held", "awaiting_ci"},
                 )
+                if not self.q.review_run_future(activation_id=activation_id):
+                    self._settle_observation(
+                        case.watch_id, case.pr, case.head_sha, state, case.verdict, detail, stamp,
+                        superseded_verdict=superseded_verdict,
+                    )
             return changed
 
     def request_review(
@@ -756,9 +809,10 @@ class WatchStore:
                     if row["turn"] == REVIEWER and row["reason"] != "review in flight"
                     else None
                 )
-                self._pipeline_wait(watch_id, f"pr:{row['pr']}", phase, stamp)
-                self._record_transition(
-                    watch_id, "review_turn", f"pr:{row['pr']}", row["turn"], row["reason"][:80] or "sweep", stamp
+                item = f"pr:{row['pr']}"
+                self._pipeline_wait(watch_id, item, phase, stamp)
+                transition = self._record_transition(
+                    watch_id, "review_turn", item, row["turn"], row["reason"][:80] or "sweep", stamp
                 )
                 self._record_decision(
                     watch_id, f"pr:{row['pr']}", row["head_sha"], row.get("trace"), stamp,
@@ -767,7 +821,9 @@ class WatchStore:
                 )
                 before = prior.get(row["pr"])
                 same_turn = before and (before.turn, before.head_sha) == (row["turn"], row["head_sha"])
-                if not same_turn and (wake := row.get("owner_wake")):
+                # An interim settlement may project this same-head turn before
+                # the policy transition that actually requests an owner wake.
+                if (not same_turn or transition is not None) and (wake := row.get("owner_wake")):
                     self.q.insert_dispatch_event(at=stamp, ambient=0, **wake)
                 self.q.insert_observation(
                     watch_id=watch_id,

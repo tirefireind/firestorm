@@ -56,6 +56,8 @@ class Request:
     retry_at: datetime | None = None
     #: Within the same class and request tier, finish admitted workflows before opening more.
     continuing: bool = False
+    #: A direct review can revalidate its offer before a prepared source sweep.
+    revalidates_review: bool = False
 
     def waiting_reason(self) -> str:
         """What the turn table says while it waits: a job's own slots, or the instance's say."""

@@ -8,6 +8,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import Executor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -576,6 +577,27 @@ def forge_identity(login: str, token: Any, name: str | None = None, email: str |
         "name": name,
         "email": email,
     }
+
+
+def read_review_evidence(
+    forge: Forgejo, pr: PullRequest, *, ci_reader: Executor | None = None
+) -> tuple[list[Review], str, list[dict[str, str]]]:
+    """Read one PR's reviews and pinned-head CI, optionally overlapping their HTTP waits."""
+    if ci_reader is None:
+        reviews = forge.reviews(pr.number)
+        state, checks = forge.ci(pr.head_sha)
+        return reviews, state, checks
+    ci = ci_reader.submit(forge.ci, pr.head_sha)
+    try:
+        reviews = forge.reviews(pr.number)
+    except Exception:
+        # Keep reviews-first error precedence and don't let a failed PR leave a
+        # read racing the next PR's policy or projection writes.
+        if not ci.cancel():
+            wait((ci,))
+        raise
+    state, checks = ci.result()
+    return reviews, state, checks
 
 
 @dataclass(frozen=True)

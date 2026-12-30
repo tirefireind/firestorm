@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -40,7 +41,7 @@ from firestorm.runtime.handoff import PhaseHandoff
 from firestorm.runtime.runner_client import RunnerRejected, RunnerSuspended
 from firestorm.statechart import StateChart
 from firestorm.store import Store
-from firestorm.watch import commands, review_reactor, review_repair
+from firestorm.watch import commands, review_reactor, review_repair, review_replay
 from firestorm.watch import service as watch_service
 from firestorm.watch.audit import PULL_HOLD, pull_resource
 from firestorm.watch.cases import WatchStore, read_packet, read_watch_status
@@ -205,6 +206,203 @@ def test_reviews_fill_the_slots_and_a_finished_review_frees_one_at_once(tmp_path
     assert [row["task_ref"] for row in rig.runners.launched][-1] == f"pr:12@{sha(12)}"
     assert rig.runners.launched[-1]["cwd"].name == "0"
     assert rig.turns()[10] == ("director", "approved at head")
+
+
+@pytest.mark.parametrize("verdict, expected", [
+    ("approve", ("director", "approved at head")),
+    ("request_changes", ("author", "changes requested at head")),
+])
+@pytest.mark.parametrize("head_moved", [False, True])
+def test_collected_verdict_updates_only_the_observed_head(tmp_path: Path, verdict, expected, head_moved: bool) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    cases = rig.dispatch.watches
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    rig.tick(1)
+    assert rig.turns()[10] == ("reviewer", "review in flight")
+    if head_moved:
+        # Collection can settle a pinned case, but must never update a newer
+        # projection (even if that projection still says "review in flight").
+        cases.replace_observations("cl-review", [{
+            "pr": 10, "title": "New head", "head_sha": sha(99), "turn": "reviewer", "reason": "review in flight",
+        }], NOW + timedelta(seconds=5))
+    old = cases.q.observation(watch_id="cl-review", pr=10)
+    rig.submit(sid, verdict)
+    tick = rig.tick(10)
+    assert tick["sweep"] is None
+    assert [row["state"] for row in tick["collected"]] == ["posted"]
+    current = cases.q.observation(watch_id="cl-review", pr=10)
+    if head_moved:
+        assert current == old
+    else:
+        assert (current.turn, current.reason) == expected
+        assert current.head_sha == old.head_sha and current.title == old.title
+        assert current.since == current.observed_at == (NOW + timedelta(seconds=10)).isoformat()
+
+
+def test_settlement_projection_does_not_swallow_the_first_policy_wake(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(10)])
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    cases = rig.dispatch.watches
+    assert cases.finish_case(sid, "withheld", detail="Policy withheld the verdict", now=NOW + timedelta(seconds=1))
+    assert rig.turns()[10] == ("director", "Policy withheld the verdict")
+
+    row = {
+        "pr": 10, "title": "PR", "head_sha": sha(10), "turn": "director", "reason": "Needs owner attention",
+        "owner_wake": {"watch_id": "owner", "text": "Check the withheld verdict", "plan_root_id": None},
+    }
+    cases.replace_observations("cl-review", [row], NOW + timedelta(seconds=2))
+    cases.replace_observations("cl-review", [row], NOW + timedelta(seconds=3))
+    [wake] = cases.q.undelivered_dispatch_events(watch_id="owner").fetchall()
+    assert wake.text == "Check the withheld verdict"
+
+
+def test_stock_reactor_grants_freed_slot_without_repolling(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(10), pull(11)])
+    apply_standing_review(tmp_path, slots=1)
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    assert rig.cases()[sid]["pr"] == 10
+    rig.submit(sid)
+    tick = rig.tick(10)
+    assert tick["sweep"] is None
+    [next_sid] = tick["started"]
+    assert rig.cases()[next_sid]["pr"] == 11
+    assert rig.turns()[10] == ("director", "approved at head")
+
+
+@pytest.mark.parametrize("after, reason", [(20, "flow_replay"), (310, "interval")])
+def test_queued_review_starts_before_owner_repair_sweep(tmp_path: Path, after: int, reason: str) -> None:
+    first, queued = pull(10), pull(11)
+    rig = Rig(tmp_path, [first, queued])
+    apply_standing_review(tmp_path, slots=1)
+    owner, repo = "change-team", "https://forge/o/r"
+    session = register_chat(rig, owner)
+    rig.web.register_pr_ownership(repo, first, owner)
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    assert rig.cases()[sid]["pr"] == first.number
+    rig.submit(sid, "request_changes", body="Blocking finding.")
+    assert not rig.web.watch_triggers("cl-review")  # No Forgejo rejection echo yet.
+
+    async def exercise() -> None:
+        service = rig.service
+        service.own_scheduler = False  # Publish the phase boundary to the instance scheduler.
+        now = NOW + timedelta(seconds=after)
+        staged = []
+        tick = await service.run_once(now=now, checkpoint=staged.append)
+        assert [row["state"] for row in tick["collected"]] == ["posted"]
+        assert tick["sweep"] is None
+        [resume] = staged
+        [repair] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+        assert (repair.pr_number, repair.state) == (first.number, "queued")
+        assert not rig.web.pending_session_messages(session)
+
+        [started] = await service.scheduler.grant({"cl-review": service}, now)
+        assert rig.cases()[started["activation_id"]]["pr"] == queued.number
+        assert rig.dispatch.watches.last_sweep("cl-review") == NOW
+
+        sweep = (await resume(now))["sweep"]
+        assert sweep["reason"] == reason and not sweep["error"]
+        [message] = rig.web.pending_session_messages(session)
+        [active] = rig.web.q.outstanding_pr_repairs(repo=repo).fetchall()
+        assert (active.pr_number, active.state, active.message_key) == (first.number, "active", message.idempotency_key)
+
+    asyncio.run(exercise())
+
+
+def test_pausing_before_a_prepared_sweep_preserves_its_native_hint(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(10), pull(11)])
+    apply_standing_review(tmp_path, slots=1)
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    rig.submit(sid)
+    trigger = rig.web.submit_watch_trigger("cl-review", source="ingress:pull_request_approved", retry=[10])
+
+    async def exercise() -> None:
+        service = rig.service
+        service.own_scheduler = False
+        now = NOW + timedelta(seconds=10)
+        staged = []
+        await service.run_once(now=now, checkpoint=staged.append)
+        [resume] = staged
+        rig.web.set_job_state("cl-review", storms.PAUSED)
+        assert (await resume(now))["sweep"] is None
+        assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [trigger["trigger_id"]]
+        assert not service.scheduler.waiting
+
+        rig.web.set_job_state("cl-review", "running")
+        tick = await service.run_once(now=now + timedelta(seconds=1))
+        assert tick["sweep"]["reason"] == "trigger:ingress:pull_request_approved"
+        assert not rig.web.watch_triggers("cl-review")
+
+    asyncio.run(exercise())
+
+
+def test_collected_failure_clears_in_flight_without_a_sweep(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, [pull(10), pull(11)])
+    apply_standing_review(tmp_path, slots=1)
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    rig.web.submit_watch_trigger("cl-review", source="api")
+    rig.tick(1)
+    assert rig.turns()[10] == ("reviewer", "review in flight")
+
+    rig.runners.summaries[sid]["budget"]["state"] = "exhausted"
+    tick = rig.tick(10)
+    [failed] = tick["collected"]
+    [next_sid] = tick["started"]
+    assert failed["state"] == "failed" and tick["sweep"] is None
+    assert rig.cases()[next_sid]["pr"] == 11
+    assert rig.turns()[10] == ("reviewer", "review failed; awaiting a fresh review decision")
+
+
+def test_sweep_overlaps_only_scoped_read_pairs_without_changing_traces(tmp_path: Path, monkeypatch) -> None:
+    serial = Rig(tmp_path / "serial", [])
+    parallel = Rig(tmp_path / "parallel", [])
+    reads = review_replay.read_review_evidence
+    pulls = [pull(12), replace(pull(11), updated_at=NOW - timedelta(days=8)), pull(10)]
+    for rig in (serial, parallel):
+        apply_standing_review(rig.tmp_path, slots=1, active_within_hours=72)
+        rig.forgejo.pulls.update({pr.number: pr for pr in pulls})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_replay, "read_review_evidence", lambda forge, pr, **kw: reads(forge, pr))
+        serial.tick()
+
+    seen = []
+    original_reviews, original_ci = parallel.forgejo.reviews, parallel.forgejo.ci
+    ci_entered = {pr.head_sha: Event() for pr in pulls}
+
+    def reviews(number):
+        if ci_reader_active:
+            assert ci_entered[sha(number)].wait(2), "CI must be readable while reviews are being observed"
+            seen.append(number)
+        return original_reviews(number)
+
+    def ci(head):
+        ci_entered[head].set()
+        return original_ci(head)
+
+    ci_reader_active = False
+    def observe(forge, pr, *, ci_reader):
+        nonlocal ci_reader_active
+        ci_reader_active = ci_reader is not None
+        try:
+            return reads(forge, pr, ci_reader=ci_reader)
+        finally:
+            ci_reader_active = False
+
+    monkeypatch.setattr(parallel.forgejo, "reviews", reviews)
+    monkeypatch.setattr(parallel.forgejo, "ci", ci)
+    monkeypatch.setattr(review_replay, "read_review_evidence", observe)
+    parallel.tick()
+    assert seen == [10, 12]
+    assert parallel.turns() == serial.turns()
+
+    def traces(rig):
+        return [
+            (row.entity_key, row.phase, row.chart, row.observation_json)
+            for row in rig.dispatch.watches.q.replay_decision_observations(since=NOW.isoformat())
+        ]
+
+    assert traces(parallel) == traces(serial)
 
 
 def test_watch_threads_a_handoff_through_one_activation_launch(tmp_path: Path) -> None:
@@ -1526,6 +1724,44 @@ def test_integration_review_waits_for_open_children(tmp_path: Path, branch_sourc
     assert [row["task_ref"] for row in rig.runners.launched] == [
         f"pr:11@{child.head_sha}", f"pr:10@{integration.head_sha}",
     ]
+
+
+@pytest.mark.parametrize("branch_source", ["auto-merge", "registered"])
+def test_grant_rechecks_children_opened_after_the_sweep_checkpoint(tmp_path: Path, branch_source: str) -> None:
+    integration = pull(11, head_ref="arrdem/working")
+    rig = Rig(tmp_path, [pull(10), integration])
+    apply_standing_review(tmp_path, slots=1, integration_base=integration.head_ref if branch_source == "auto-merge" else None)
+    if branch_source == "registered":
+        commands.create_supervisor(
+            rig.web, name="owner", title="Owner", goal="Own the integration branch",
+            project={"name": OPTIONS["repo"], "forge": OPTIONS["forge"], "clone": OPTIONS["clone"]},
+        )
+        Records(rig.dispatch.watches).add_branch("sv-owner", integration.head_ref, "trunk", TRUNK, NOW)
+    [sid] = rig.tick()["sweep"]["dispatched"]
+    assert rig.cases()[sid]["pr"] == 10
+    rig.submit(sid)
+    rig.web.submit_watch_trigger("cl-review", source="ingress:pull_request_approved", retry=[10])
+
+    async def exercise() -> None:
+        service = rig.service
+        service.own_scheduler = False  # Drive the dispatcher's checkpoint and grant explicitly.
+        now = NOW + timedelta(seconds=10)
+        staged = []
+        first_half = await service.run_once(now=now, checkpoint=staged.append)
+        assert first_half["sweep"] is None
+        [resume] = staged
+        child = pull(12, base_ref=integration.head_ref, base_sha=integration.head_sha)
+        rig.forgejo.pulls[12] = child
+        trigger = rig.web.submit_watch_trigger("cl-review", source="ingress:pull_request", retry=[12])
+
+        assert await service.scheduler.grant({"cl-review": service}, now) == []
+        queued = service.scheduler.waiting[("cl-review", "pr:11")]
+        assert queued.held == "waiting on 1 open child PR(s)"
+        assert [row["activation_id"] for row in rig.runners.launched] == [sid]
+        assert (await resume(now))["sweep"]["reason"] == "trigger:ingress:pull_request_approved"
+        assert [t["id"] for t in rig.web.watch_triggers("cl-review")] == [trigger["trigger_id"]]
+
+    asyncio.run(exercise())
 
 
 def test_a_linear_stack_still_reviews_its_parent_first(tmp_path: Path) -> None:

@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from functools import lru_cache
+from importlib.resources import files
 from typing import Any
 
 from firestorm.bundles.execution import PinnedRules
 from firestorm.bundles.manifest import Bundle, digest
 from firestorm.bundles.runtime import RuleError
-from firestorm.bundles.stormfile import DEFS, DEFS_LABEL
+from firestorm.bundles.stormfile import DEFS_LABEL
 from firestorm.statechart import DecisionTrace
 
 REACTOR = "review_reactor"
@@ -55,7 +56,7 @@ class ReactorDecision:
 def _legacy_reactor() -> ReviewReactor:
     # A host upgrade cannot change the policy of a pre-reactor bundle.
     # Keep its recorded label and digest; new bundles may bind another implementation.
-    source = DEFS.joinpath("review_reactor.star").read_text()
+    source = files("firestorm_starlark").joinpath("host/pre_reactor_policy.txt").read_text()
     if digest(source) != _LEGACY_DIGEST:
         raise ReactorError("the immutable review reactor v1 compatibility module has changed")
     return ReviewReactor(

@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
@@ -538,16 +539,14 @@ class Reviewing(ReplayObservations):
 
         if replay.reviews is None:
             if read is None:
-                replay.reviews = self.forgejo.reviews(pr.number)
-                replay.ci_state, replay.checks = self.forgejo.ci(pr.head_sha)
+                replay.read_forge_evidence()
             else:
                 replay.reviews = read("live_reviews", self.forgejo.reviews, pr.number)
                 replay.ci_state, replay.checks = read("live_ci", self.forgejo.ci, pr.head_sha)
         reviews, obsolete = self._current_reviews(pr, replay.reviews)
         equivalents = self.cases.equivalent_heads(self.config.repo_key, pr.number, pr.head_sha)
         intake["checks"] = replay.checks
-        same_repo = pr.head_repo == pr.base_repo == self.config.repo
-        integration_branch = same_repo and pr.head_ref in replay.protected.union(self.config.auto_merge_bases)
+        integration_branch = self._integration_branch(pr, replay.protected)
         open_children = sum(
             child.number != pr.number and child.base_ref == pr.head_ref
             and child.head_repo == child.base_repo == self.config.repo
@@ -577,6 +576,11 @@ class Reviewing(ReplayObservations):
             observe=observe_turn,
         )
         return decision, reviews, intake
+
+    def _integration_branch(self, pr: PullRequest, protected: set[str]) -> bool:
+        return pr.head_repo == pr.base_repo == self.config.repo and (
+            pr.head_ref in protected or pr.head_ref in self.config.auto_merge_bases
+        )
 
     def _select_review_offers(
         self,
@@ -621,6 +625,21 @@ class Reviewing(ReplayObservations):
         pulls: list[PullRequest],
         choose_held: Callable[[dict[str, Any]], str | None],
     ) -> None:
+        # Only the two independent GETs for one PR overlap. Scope, policy,
+        # Git, traces and writes stay ordered on the watch thread; later PRs
+        # must see any earlier projection on a shared commit.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="review-ci") as ci_reader:
+            await self._sweep(now, summary, pulls=pulls, choose_held=choose_held, ci_reader=ci_reader)
+
+    async def _sweep(
+        self,
+        now: datetime,
+        summary: dict[str, Any],
+        *,
+        pulls: list[PullRequest],
+        choose_held: Callable[[dict[str, Any]], str | None],
+        ci_reader: Executor,
+    ) -> None:
         watch_id = self.config.id
         self.workflows.begin_sweep(now)
         authors, branches, restacks = self._managed_scope()
@@ -646,7 +665,7 @@ class Reviewing(ReplayObservations):
             # Review scope still governs discovery and replay. Already registered
             # owners get status for observed pulls even when review intake declines.
             owner = self.repairs.observe_owner(pr, discover=gate is None)
-            replay = ReplaySweep(self, pr, pulls, branches, restacks, owner, now)
+            replay = ReplaySweep(self, pr, pulls, branches, restacks, owner, now, ci_reader=ci_reader)
             decision, current_reviews, intake = self._review_evidence(
                 replay,
                 authors,
@@ -924,10 +943,10 @@ class Reviewing(ReplayObservations):
             # Collection can free capacity without this watch sweeping. Recheck live
             # scope and exact-head offer admission before reserving a new actor.
             missing = "live_pull"
-            def read(fact: str, observe: Callable[..., Any], key: Any) -> Any:
+            def read(fact: str, observe: Callable[..., Any], *keys: Any) -> Any:
                 nonlocal missing
                 missing = fact
-                return observe(key)
+                return observe(*keys)
 
             fresh_reviews, fresh_intake, fresh_turn = reviews, intake, prior
             try:
@@ -951,7 +970,21 @@ class Reviewing(ReplayObservations):
                     missing = "live_turn"
                     authors, branches, restacks = self._managed_scope()
                     owner = self.repairs.observe_owner(current)
-                    replay = ReplaySweep(self, current, list(self._observed_pulls.values()), branches, restacks, owner, now)
+                    pulls = list(self._observed_pulls.values())
+                    if self._integration_branch(current, branches):
+                        # A child can open on this head without moving the PR's
+                        # own revision or changing its CI. Re-observe topology
+                        # before evaluating the pinned open-children gate.
+                        pulls = read("live_topology", self.forgejo.open_pulls)
+                        observed = next((pull for pull in pulls if pull.number == current.number), None)
+                        if (
+                            observed is None or self.snapshot_change(observed, current)
+                            or (observed.head_repo, observed.head_ref, observed.head_sha, observed.base_repo, observed.base_sha)
+                            != (current.head_repo, current.head_ref, current.head_sha, current.base_repo, current.base_sha)
+                        ):
+                            return {"defer": True, "reason": "review topology changed during grant"}
+                    missing = "live_turn"
+                    replay = ReplaySweep(self, current, pulls, branches, restacks, owner, now)
                     fresh_turn, evidence, fresh_intake = self._review_evidence(replay, authors, None, grant=True, read=read)
                     if evidence is None:
                         return {"defer": True, "reason": fresh_turn.reason}
@@ -1013,7 +1046,7 @@ class Reviewing(ReplayObservations):
             except RuleError as exc:
                 if future is None:
                     raise
-                self.workflows.fail(future[0], pr.number, exc)
+                self.workflows.fail(future[0], exc, now)
                 return {"activation_id": None, "reason": str(exc)[:300]}
             except (CheckoutError, ValueError) as exc:
                 started = {"activation_id": None, "reason": f"checkout failed: {exc}"[:300]}
@@ -1051,6 +1084,7 @@ class Reviewing(ReplayObservations):
             start=start,
             note=note,
             requested=asked is not None,
+            revalidates_review=future is None,
         )
 
     def _storm_instructions(self, pr: PullRequest, *, bundle=None) -> str:
@@ -2466,6 +2500,8 @@ class Reviewing(ReplayObservations):
                 for r in reviews
             )
         )
+        if posted and not receipt_live:
+            outcome["superseded_verdict"] = True
         settlement = {
             "outcome": outcome["state"],
             "verdict": verdict,

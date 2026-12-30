@@ -418,6 +418,13 @@ ORDER BY pr;
 INSERT INTO watch_observation (watch_id, pr, title, head_sha, turn, reason, since, observed_at)
 VALUES (:watch_id, :pr, :title, :head_sha, :turn, :reason, :since, :observed_at);
 
+-- name: settle-review-observation!
+UPDATE watch_observation
+SET turn = :turn, reason = :reason,
+    since = CASE WHEN turn = :turn THEN since ELSE :at END, observed_at = :at
+WHERE watch_id = :watch_id AND pr = :pr AND head_sha = :head_sha AND turn = 'reviewer'
+    AND observed_at <= :at;
+
 -- name: running-mend-cases
 SELECT * FROM mend_case
 WHERE watch_id = :watch_id AND state = 'running'

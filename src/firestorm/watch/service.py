@@ -11,7 +11,7 @@ import math
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -141,6 +141,18 @@ def _never_started(summary: dict[str, Any]) -> bool:
 #: A revision that could not be bound is tried again this often, not on every tick: binding
 #: reads the credential, which may mean asking the password manager.
 REBIND_AFTER = timedelta(seconds=60)
+
+SweepContinuation = Callable[[datetime], Awaitable[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class _SweepPlan:
+    reason: str | None
+    triggers: tuple[str, ...]
+    webhook_pulls: frozenset[int] = frozenset()
+    pulls: list[PullRequest] | None = None
+    observation_error: Exception | None = None
+    native_hints: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -639,7 +651,9 @@ class WatchService:
             ).rstrip("/") == config.forgejo_url.rstrip("/"):
                 self.web_store.submit_watch_trigger(job["id"], source="host_pr_merge", reason=f"PR #{pr.number} merged")
 
-    async def run_once(self, *, now: datetime | None = None) -> dict[str, Any]:
+    async def run_once(
+        self, *, now: datetime | None = None, checkpoint: Callable[[SweepContinuation], None] | None = None,
+    ) -> dict[str, Any]:
         now = now or datetime.now(timezone.utc)
         result: dict[str, Any] = {"collected": [], "sweep": None}
         stopped = await self.reap()
@@ -684,15 +698,15 @@ class WatchService:
         reviewing = isinstance(self.work, Reviewing)
         allocation_changed = self.config.allocation != old_allocation
         bundle_changed = self.bound.manifest_id != old_manifest
-        pulls, observation_error = None, None
         if reviewing:
             try:
-                reason, triggers, webhook_pulls, pulls, observation_error = await self._review_tick(
+                plan = await self._review_tick(
                     now,
                     result,
                     stopped=bool(stopped),
                     allocation_changed=allocation_changed,
                     bundle_changed=bundle_changed,
+                    reserve_native=checkpoint is not None,
                 )
             except RuleError as exc:
                 self._withdraw()
@@ -713,59 +727,33 @@ class WatchService:
                 reason = "allocation_changed"
             if reason is None and bundle_changed:
                 reason = "bundle_changed"
-        if reason:
-            with self.store.feed_sweep(self.config.id):
-                watermark = self.store.sweep_watermark()
-                summary: dict[str, Any] = {"reason": reason, "open": 0, "dispatched": [], "error": None}
-                released = []
-                try:
-                    if observation_error:
-                        raise observation_error
-                    if reviewing and pulls is None:
-                        pulls, retired = await self.work.observe(
-                            now, partial(self.source.poll, None, now), hinted_pulls=webhook_pulls,
-                        )
-                        result["collected"] += retired
-                    # Before the sweep, so it reads the turn a release just changed.
-                    if reviewing:
-                        choose = partial(
-                            self._review_choice, now, result, self.bound.review.reactor, "held", allowed=["release", "wait"]
-                        )
-                        released = self.work.release(now, choose)
-                    else:
-                        released = self.work.release(now)
-                    result["collected"] += released
-                    if reviewing:
-                        await self.work.sweep(now, summary, pulls=pulls, choose_held=choose)
-                        self._review_offers_invalidated = False
-                    elif self.source is None:
-                        await self.work.sweep(now, summary)
-                    else:
-                        # These sources are full snapshots. The trigger queue and event
-                        # feed watermark are not source cursors. Poll at the sweep's
-                        # existing read point, after any policy preparation.
-                        await self.work.sweep(now, summary, poll=partial(self.source.poll, None, now))
-                except (ValueError, StarlarkError):
-                    if reviewing:
-                        # No request from an earlier sweep may survive a policy refusal.
-                        self.scheduler.withdraw(self.job_id)
-                    raise
-                except (ForgejoError, MiddenError, CheckoutError, ChitError) as exc:
-                    summary["error"] = str(exc)[:300]
-                    searches = getattr(self.work, "searches", None)
-                    if searches is not None:
-                        searches.reset()
-                # A sweep on the last good revision does not hide that the current one cannot run.
-                self.store.record_sweep(
-                    self.config.id,
-                    reason=reason,
-                    error=summary["error"] or result.get("fault"),
-                    now=now,
-                    watermark=watermark,
-                    triggers=triggers,
-                    released=bool(released),
-                )
-                result["sweep"] = summary
+            plan = _SweepPlan(reason, triggers)
+        if plan.reason:
+            queued = self.scheduler.waiting.values()
+            # A sweep reason explains the work, not whether it must precede
+            # admission. Only trigger batches that aren't reserved native
+            # hints require the sweep before using existing direct offers.
+            if (
+                checkpoint is not None and reviewing and (not plan.triggers or plan.native_hints)
+                and not fault and plan.observation_error is None
+                and not (allocation_changed or bundle_changed or self._review_offers_invalidated)
+                and queued and all(offer.revalidates_review for offer in queued) and self.free_slots()
+            ):
+                # Dispatch can fill capacity from the existing direct offers
+                # before resuming the already-authorized sweep.
+                binding = self.bound
+
+                async def resume(resumed_at: datetime) -> dict[str, Any]:
+                    # Only the same live binding can execute an already-selected
+                    # sweep. Its native hints remain pending if control changed.
+                    state = (self.web_store.job(self.job_id) or {}).get("state")
+                    if state in (None, PAUSED, STOPPED, ARCHIVED) or self.refresh(resumed_at) or self.bound is not binding:
+                        return await self.run_once(now=resumed_at)
+                    return await self._run_sweep(resumed_at, plan, {"collected": [], "sweep": None})
+
+                checkpoint(resume)
+            else:
+                await self._run_sweep(now, plan, result)
         if self.own_scheduler:
             admission = await self.scheduler.grant({self.job_id: self}, now)
             started = [row["activation_id"] for row in admission if row.get("activation_id")]
@@ -775,6 +763,66 @@ class WatchService:
                 result["sweep"]["dispatched"] = started
             elif started:
                 result["started"] = started
+        return result
+
+    async def _run_sweep(self, now: datetime, plan: _SweepPlan, result: dict[str, Any]) -> dict[str, Any]:
+        assert plan.reason is not None
+        if plan.native_hints:
+            self.web_store.consume_watch_triggers(self.job_id, list(plan.native_hints))
+        reviewing = isinstance(self.work, Reviewing)
+        pulls = plan.pulls
+        with self.store.feed_sweep(self.config.id):
+            watermark = self.store.sweep_watermark()
+            summary: dict[str, Any] = {"reason": plan.reason, "open": 0, "dispatched": [], "error": None}
+            released = []
+            try:
+                if plan.observation_error:
+                    raise plan.observation_error
+                if reviewing and pulls is None:
+                    pulls, retired = await self.work.observe(
+                        now, partial(self.source.poll, None, now), hinted_pulls=plan.webhook_pulls,
+                    )
+                    result["collected"] += retired
+                # Before the sweep, so it reads the turn a release just changed.
+                if reviewing:
+                    choose = partial(
+                        self._review_choice, now, result, self.bound.review.reactor, "held", allowed=["release", "wait"]
+                    )
+                    released = self.work.release(now, choose)
+                else:
+                    released = self.work.release(now)
+                result["collected"] += released
+                if reviewing:
+                    await self.work.sweep(now, summary, pulls=pulls, choose_held=choose)
+                    self._review_offers_invalidated = False
+                elif self.source is None:
+                    await self.work.sweep(now, summary)
+                else:
+                    # These sources are full snapshots. The trigger queue and event
+                    # feed watermark are not source cursors. Poll at the sweep's
+                    # existing read point, after any policy preparation.
+                    await self.work.sweep(now, summary, poll=partial(self.source.poll, None, now))
+            except (ValueError, StarlarkError):
+                if reviewing:
+                    # No request from an earlier sweep may survive a policy refusal.
+                    self.scheduler.withdraw(self.job_id)
+                raise
+            except (ForgejoError, MiddenError, CheckoutError, ChitError) as exc:
+                summary["error"] = str(exc)[:300]
+                searches = getattr(self.work, "searches", None)
+                if searches is not None:
+                    searches.reset()
+            # A sweep on the last good revision does not hide that the current one cannot run.
+            self.store.record_sweep(
+                self.config.id,
+                reason=plan.reason,
+                error=summary["error"] or result.get("fault"),
+                now=now,
+                watermark=watermark,
+                triggers=plan.triggers,
+                released=bool(released),
+            )
+            result["sweep"] = summary
         return result
 
     def _fire_wakes(self, now: datetime, result: dict[str, Any]) -> bool:
@@ -818,7 +866,8 @@ class WatchService:
         stopped: bool,
         allocation_changed: bool,
         bundle_changed: bool,
-    ) -> tuple[str | None, tuple[str, ...], frozenset[int], list[PullRequest] | None, Exception | None]:
+        reserve_native: bool,
+    ) -> _SweepPlan:
         reactor = self.bound.review.reactor
         pending = self.web_store.watch_triggers(self.job_id)
         try:
@@ -840,9 +889,9 @@ class WatchService:
             raise
         plan = decision.outcome
         reason, triggers, dropped = plan["reason"], tuple(plan["triggers"]), plan["drop_triggers"]
-        webhook_pulls = (
-            self._take_review_triggers(pending, triggers, dropped)
-            if "review_take_triggers" in decision.handoffs else frozenset()
+        webhook_pulls, native_hints = (
+            self._take_review_triggers(pending, triggers, dropped, reserve_native=reserve_native)
+            if "review_take_triggers" in decision.handoffs else (frozenset(), ())
         )
         pulls, observation_error = None, None
         if "review_sweep" in decision.handoffs or bundle_changed:
@@ -879,29 +928,35 @@ class WatchService:
             plan = decision.outcome
             reason, triggers = plan["reason"], tuple(plan["triggers"])
             if "review_take_triggers" in decision.handoffs:
-                webhook_pulls = self._take_review_triggers(deferred, triggers, plan["drop_triggers"])
+                webhook_pulls, native_hints = self._take_review_triggers(
+                    deferred, triggers, plan["drop_triggers"], reserve_native=reserve_native,
+                )
             if triggers:
                 # The bundle fence may have polled while these triggers were still pending
                 # and able to coalesce. Sweep from a new observation after taking them.
                 pulls, observation_error = None, None
         if observation_error is not None and not reason:
             raise ReactorError(str(observation_error))
-        return reason, triggers, webhook_pulls, pulls, observation_error
+        return _SweepPlan(reason, triggers, webhook_pulls, pulls, observation_error, native_hints)
 
     def _take_review_triggers(
-        self, pending: list[dict[str, Any]], selected: tuple[str, ...], dropped: list[str]
-    ) -> frozenset[int]:
+        self, pending: list[dict[str, Any]], selected: tuple[str, ...], dropped: list[str], *, reserve_native: bool,
+    ) -> tuple[frozenset[int], tuple[dict[str, Any], ...]]:
         taken = [t for t in pending if t["id"] in selected]
         # Native ingress names pulls to observe, not cases to retire or retry.
         retries = {item for t in taken if not t["source"].startswith(INGRESS_TRIGGER_PREFIX) for item in t["retry"]}
         for item in sorted(retries):
             self.work.retire(item)
-        # Close the selected batch before polling so a request during collection
-        # cannot coalesce into a sweep that has already observed the forge.
-        self.web_store.consume_watch_triggers(self.job_id, taken, dropped=tuple(dropped))
+        # Native ingress only appends immutable hint receipts. When dispatch
+        # can interpose a grant, leave these durable until the sweep resumes.
+        # Operator triggers can coalesce, so close that batch before the poll.
+        native_hints = tuple(taken) if reserve_native and all(
+            t["source"].startswith(INGRESS_TRIGGER_PREFIX) for t in taken
+        ) else ()
+        self.web_store.consume_watch_triggers(self.job_id, [] if native_hints else taken, dropped=tuple(dropped))
         return frozenset(
             item for t in taken if t["source"].startswith(INGRESS_TRIGGER_PREFIX) for item in t["retry"]
-        )
+        ), native_hints
 
     def _retire_finished_conversation(self, now: datetime) -> None:
         """Close through the normal conversation path, only after the runner has durably parked."""
@@ -1047,7 +1102,8 @@ class WatchService:
             return "startup", (), frozenset()
         if self.config.interval_seconds and now - last >= timedelta(seconds=self.config.interval_seconds):
             return "interval", (), frozenset()
-        # A slot freed while this job had work waiting: read the forge again before it starts.
+        # Non-review sources can need a fresh poll to discover work after collection.
+        # Review scheduling is handled by its pinned reactor in _review_tick.
         if self.backlog and freed:
             return "slot_freed", (), frozenset()
         return None, (), frozenset()

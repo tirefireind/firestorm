@@ -439,7 +439,7 @@ class ReviewWorkflow:
                 stale = self.review.stale_detail(run, pr or closed.get(run.pr))
                 outcome = {"state": "stale", "pr_detail": stale}
                 with cases.db:
-                    cases.q.finish_review_run(id=run.id, state="stale", result_json=json.dumps(result))
+                    cases.settle_review_run(run.id, "stale", result, now=now)
                     self._record_result(run, outcome, None, now)
     def inactive_reason(self, activation_id: str) -> str | None:
         run = self.review.cases.review_run_for_activation(activation_id)
@@ -644,7 +644,7 @@ class ReviewWorkflow:
                 if run.state == "needs_decision" and self._decision_clarification(run, assignment["owner_job_id"]):
                     review.cases.q.retire_review_run(id=run.id)
 
-    def _start(self, pr: PullRequest, reviews: list[Review], args: tuple[Any, ...]) -> Any:
+    def _start(self, pr: PullRequest, reviews: list[Review], args: tuple[Any, ...], now: datetime) -> Any:
         review, watch_id = self.review, self.review.config.id
         bound = review.service.bound
         manifest_id, values = bound.manifest_id, bound.param_values
@@ -725,17 +725,12 @@ class ReviewWorkflow:
             if inserted and group is not None:
                 review.cases.q.supersede_review_run_group(watch_id=watch_id, supersession_group=group, id=run_id)
             if inserted and error:
-                self._finish(run_id, "failed", {"error": error})
+                review.cases.settle_review_run(run_id, "failed", {"error": error}, now=now)
         return review.cases.q.review_run_by_id(id=run_id) if inserted else self.run(pr)
 
-    def _finish(self, run_id: str, state: str, result: Any) -> None:
+    def fail(self, run_id: str, error: RuleError, now: datetime) -> None:
         with self.review.cases.db:
-            self.review.cases.q.finish_review_run(id=run_id, state=state, result_json=json.dumps(result))
-
-    def fail(self, run_id: str, pr: int, error: RuleError) -> None:
-        detail = str(error)
-        self._finish(run_id, "failed", {"error": detail})
-        self.review.cases.note(self.review.config.id, pr, f"flow failed: {detail}"[:300])
+            self.review.cases.settle_review_run(run_id, "failed", {"error": str(error)}, now=now)
 
     def requests(
         self,
@@ -751,7 +746,7 @@ class ReviewWorkflow:
         if run is None:
             if not admit_new:
                 return []
-            run = self._start(pr, reviews, args)
+            run = self._start(pr, reviews, args, now)
         if run.state not in _ACTIVE:
             result = json.loads(run.result_json) if run.result_json else {}
             detail = result.get("error") if isinstance(result, dict) else None
@@ -780,7 +775,7 @@ class ReviewWorkflow:
         try:
             return self._requests(run, pr, args, now, admit_new=admit_new)
         except RuleError as exc:
-            self.fail(run.id, pr.number, exc)
+            self.fail(run.id, exc, now)
             return []
         except (CheckoutError, ForgejoError):
             self._schedule(run.id, now + _REPLAY_BACKSTOP)
@@ -918,8 +913,8 @@ class ReviewWorkflow:
 
         if plan["completions"]:
             [value] = plan["completions"]
-            self._finish(run.id, "done", value)
-            review.cases.note(review.config.id, pr.number, "flow done")
+            with review.cases.db:
+                review.cases.settle_review_run(run.id, "done", value, now=now)
             return []
         if plan["publications"]:
             [publication] = plan["publications"]
@@ -1152,7 +1147,10 @@ class ReviewWorkflow:
             summary = outcome["detail"]
             result = {**result, "error": summary}
         with review.cases.db:
-            review.cases.q.finish_review_run(id=run.id, state=outcome["state"], result_json=json.dumps(result))
+            review.cases.settle_review_run(
+                run.id, outcome["state"], result, now=now, verdict=verdict, detail=outcome["detail"],
+                superseded_verdict=outcome.get("superseded_verdict", False),
+            )
             if findings_live and finding_round is not None:
                 # Project the confirmed publication and its live baseline in the
                 # same dispatch transaction. If interrupted, the forge receipt
@@ -1167,7 +1165,6 @@ class ReviewWorkflow:
                     partition_key=partition, schema_ver=2,
                 )])
             self._record_result(run, outcome, verdict, now)
-        review.cases.note(review.config.id, pr.number, f"flow {outcome['state']}: {summary}"[:300])
         if answer:
             review._answer(
                 case, result, outcome["state"], outcome.get("review_url"), now,

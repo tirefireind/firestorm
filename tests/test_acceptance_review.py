@@ -316,6 +316,19 @@ def test_acceptance_runs_in_panel_and_routes_four_verdicts(
     findings = [_finding()] if technical_blocker else []
     _submit(rig, technical, pr, _report("technical", *findings))
     rig.tick(6, watch, sweep=False)
+    assert watch.work.workflows.run(pr).state == state
+    # The pass that settled the panel must also publish the new turn. A later
+    # sweep may infer a posted verdict from the forge, but ambiguity never posts.
+    observation = watch.store.q.observation(watch_id=watch.job_id, pr=pr.number)
+    assert observation.head_sha == pr.head_sha
+    if forge_event == "APPROVED":
+        assert (observation.turn, observation.reason) == ("director", "approved at head")
+    elif forge_event == "REQUEST_CHANGES":
+        assert (observation.turn, observation.reason) == ("author", "changes requested at head")
+    elif state == "needs_decision":
+        assert (observation.turn, observation.reason) == ("director", "owner decision required")
+    else:
+        assert observation.turn == "director"
     watch = rig.make("matrix")
     rig.tick(40, watch)
     run = watch.work.workflows.run(pr)

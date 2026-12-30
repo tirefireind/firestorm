@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import Executor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,7 @@ from firestorm.bundles.binding import applied_chart, target_scope
 from firestorm.bundles.repair import pinned_bundle
 from firestorm.bundles.runtime import RuleError
 from firestorm.plugins.attachment_policy import ATTACHMENT_POLICY
-from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest, Review
+from firestorm.plugins.forgejo import ForgejoError, ForgejoMergeRebaseConflict, PullRequest, Review, read_review_evidence
 from firestorm.plugins.git import CheckoutError, ReviewCheckout
 from firestorm.statechart import StateChart
 from firestorm.watch import commands
@@ -293,6 +294,7 @@ class ReplaySweep:
     before_review_git_requested: bool = False
     git_probed: bool = False
     git_clean: bool | None = None
+    ci_reader: Executor | None = None
 
     def probe_git(self) -> bool | None:
         if not self.git_probed:
@@ -524,11 +526,13 @@ class ReplaySweep:
         return {"initial": facts, "steps": steps, "outcome": outcome}
 
     def _observe_approval(self) -> dict:
-        forge, pr = self.watch.forgejo, self.pr
-        reviews = forge.reviews(pr.number)
-        ci_state, checks = forge.ci(pr.head_sha)
-        self.reviews, self.ci_state, self.checks = reviews, ci_state, checks
+        reviews, ci_state, checks = self.read_forge_evidence()
         return approval_evidence(reviews, ci_state, checks)
+
+    def read_forge_evidence(self) -> tuple[list[Review], str, list[dict[str, str]]]:
+        evidence = read_review_evidence(self.watch.forgejo, self.pr, ci_reader=self.ci_reader)
+        self.reviews, self.ci_state, self.checks = evidence
+        return evidence
 
     def _route(
         self, approval: str | None, rejection: ForgejoMergeRebaseConflict | None, *,

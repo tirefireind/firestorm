@@ -17,9 +17,8 @@ def _schedule(facts, triggers):
         not facts["dry_run"] and age >= 15 and facts["repair_pending"]
     ):
         return {"reason": "flow_replay"}
-    if facts["backlog"] and facts["freed"]:
-        # Refresh the forge snapshot before admitting a previously queued review.
-        return {"reason": "slot_freed"}
+    # Queued review offers re-observe their own PR at grant; a free slot is
+    # not a reason to delay them for a repository-wide sweep.
     return {}
 
 def review_reactor(phase, facts):
